@@ -214,6 +214,42 @@ describe("status_mapper", function()
 		end)
 	end)
 
+	it("uses the same XY resolution for display and priority", function()
+		local cases = {
+			["T "] = { "MODIFIED_STAGED", "modified" },
+			[" T"] = { "MODIFIED_UNSTAGED", "modified" },
+			TT = { "MODIFIED_STAGED", "modified" },
+			[" A"] = { "ADDED", "added" },
+			[" R"] = { "RENAMED", "renamed" },
+			[" C"] = { "COPIED", "copied" },
+			AT = { "ADDED", "added" },
+			TD = { "MODIFIED_STAGED", "modified" },
+			RT = { "RENAMED", "renamed" },
+			TU = { "CONFLICT", "conflict" },
+			DD = { "CONFLICT", "conflict" },
+		}
+		for code, expected in pairs(cases) do
+			local group, symbol = status_mapper.map(code, test_symbols)
+			assert.equals(constants.HIGHLIGHT_GROUPS[expected[1]], group, code)
+			assert.equals(test_symbols[expected[2]], symbol, code)
+			assert.equals(
+				constants.PRIORITY[expected[1]],
+				status_mapper.get_priority(code),
+				code
+			)
+		end
+	end)
+
+	it("rejects records longer than a porcelain status pair", function()
+		local group, symbol = status_mapper.map("M x", test_symbols)
+		assert.is_nil(group)
+		assert.is_nil(symbol)
+		assert.equals(
+			constants.PRIORITY.NONE,
+			status_mapper.get_priority("M x")
+		)
+	end)
+
 	describe("get_priority", function()
 		describe("edge cases", function()
 			it("should return NONE for nil", function()

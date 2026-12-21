@@ -2,20 +2,24 @@ local M = {}
 
 local uv = vim.uv or vim.loop
 
+function M.git(repo_dir, ...)
+	local cmd = { "git", "-C", repo_dir, ... }
+	local output = vim.fn.system(cmd)
+	local code = vim.v.shell_error
+	if code ~= 0 then
+		local msg = "%s exited %d:\n%s"
+		error(msg:format(table.concat(cmd, " "), code, output), 2)
+	end
+	return output
+end
+
 function M.create_temp_git_repo()
 	local tmp_dir = vim.fn.tempname()
 	vim.fn.mkdir(tmp_dir, "p")
 
-	vim.fn.system({ "git", "init", tmp_dir })
-	vim.fn.system({
-		"git",
-		"-C",
-		tmp_dir,
-		"config",
-		"user.email",
-		"test@test.com",
-	})
-	vim.fn.system({ "git", "-C", tmp_dir, "config", "user.name", "Test" })
+	M.git(tmp_dir, "init")
+	M.git(tmp_dir, "config", "user.email", "test@test.com")
+	M.git(tmp_dir, "config", "user.name", "Test")
 
 	return tmp_dir
 end
@@ -29,16 +33,16 @@ function M.create_file(repo_dir, filename, content)
 		vim.fn.mkdir(parent, "p")
 	end
 
-	vim.fn.writefile(vim.split(content, "\n"), filepath)
+	assert(vim.fn.writefile(vim.split(content, "\n"), filepath) == 0)
 end
 
 function M.stage_file(repo_dir, filename)
-	vim.fn.system({ "git", "-C", repo_dir, "add", filename })
+	M.git(repo_dir, "add", "--", filename)
 end
 
 function M.commit(repo_dir, message)
 	message = message or "test commit"
-	vim.fn.system({ "git", "-C", repo_dir, "commit", "-m", message })
+	M.git(repo_dir, "commit", "-m", message)
 end
 
 function M.create_and_commit_file(repo_dir, filename, content)
@@ -49,11 +53,11 @@ end
 
 function M.delete_file(repo_dir, filename)
 	local filepath = repo_dir .. "/" .. filename
-	vim.fn.delete(filepath)
+	assert(vim.fn.delete(filepath) == 0, "Could not delete " .. filepath)
 end
 
 function M.rename_file(repo_dir, old_name, new_name)
-	vim.fn.system({ "git", "-C", repo_dir, "mv", old_name, new_name })
+	M.git(repo_dir, "mv", "--", old_name, new_name)
 end
 
 function M.create_directory(repo_dir, dirname)
@@ -62,15 +66,7 @@ function M.create_directory(repo_dir, dirname)
 end
 
 function M.get_git_status(repo_dir)
-	local result = vim.fn.system({
-		"git",
-		"-C",
-		repo_dir,
-		"status",
-		"--porcelain",
-		"--ignored",
-	})
-	return result
+	return M.git(repo_dir, "status", "--porcelain=v1", "--ignored")
 end
 
 function M.cleanup(dir)
@@ -80,26 +76,20 @@ function M.cleanup(dir)
 end
 
 function M.wait_for(condition, timeout_ms)
-	timeout_ms = timeout_ms or 5000
-	return vim.wait(timeout_ms, condition, 10)
+	local ready = vim.wait(timeout_ms or 5000, condition, 10)
+	return ready
 end
 
 function M.reset_oil_git_modules()
-	local modules = {
-		"oil-git",
-		"oil-git.init",
-		"oil-git.config",
-		"oil-git.constants",
-		"oil-git.git",
-		"oil-git.highlights",
-		"oil-git.path",
-		"oil-git.status_mapper",
-		"oil-git.trie",
-		"oil-git.util",
-		"oil-git.health",
-	}
-	for _, mod in ipairs(modules) do
-		package.loaded[mod] = nil
+	for _, group in ipairs({ "OilGitStatus", "OilGitDeferredInit" }) do
+		if vim.fn.exists("#" .. group) == 1 then
+			vim.api.nvim_del_augroup_by_name(group)
+		end
+	end
+	for name in pairs(package.loaded) do
+		if name == "oil-git" or name:match("^oil%-git%.") then
+			package.loaded[name] = nil
+		end
 	end
 end
 
@@ -124,24 +114,43 @@ function M.create_gitignore(repo_dir, patterns)
 end
 
 function M.count_extmarks(bufnr)
-	if not vim.api.nvim_buf_is_valid(bufnr) then
-		return 0
-	end
-	local ns_id = vim.api.nvim_create_namespace("oil_git_status_" .. bufnr)
-	local ok, extmarks =
-		pcall(vim.api.nvim_buf_get_extmarks, bufnr, ns_id, 0, -1, {})
-	if ok then
-		return #extmarks
-	end
-	return 0
+	local ns = vim.api.nvim_create_namespace("oil_git_status")
+	return #vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, {})
 end
 
-function M.wait_for_oil_entries(bufnr, timeout_ms)
-	timeout_ms = timeout_ms or 2000
-	return vim.wait(timeout_ms, function()
-		local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-		return #lines > 1 or (lines[1] and lines[1] ~= "")
-	end, 50)
+function M.get_highlight(name)
+	if vim.api.nvim_get_hl then
+		return vim.api.nvim_get_hl(0, { name = name })
+	end
+	local hl = vim.api.nvim_get_hl_by_name(name, true)
+	return { fg = hl.foreground }
+end
+
+function M.wait_for_oil_entries(bufnr, timeout_ms, expected_name)
+	local oil = require("oil")
+	return M.wait_for(function()
+		if not vim.b[bufnr].oil_ready or vim.b[bufnr].oil_rendering then
+			return false
+		end
+		for line = 1, vim.api.nvim_buf_line_count(bufnr) do
+			local entry = oil.get_entry_on_line(bufnr, line)
+			if entry and entry.id and entry.name ~= ".." then
+				if not expected_name or entry.name == expected_name then
+					return true
+				end
+			end
+		end
+		return false
+	end, timeout_ms or 2000)
+end
+
+function M.open_oil(dir, expected_name)
+	assert(expected_name, "Expected an Oil entry name")
+	require("oil").open(dir)
+	local buf = vim.api.nvim_get_current_buf()
+	local ready = M.wait_for_oil_entries(buf, 5000, expected_name)
+	assert(ready, "Timed out waiting for " .. expected_name .. " in " .. dir)
+	return buf
 end
 
 return M

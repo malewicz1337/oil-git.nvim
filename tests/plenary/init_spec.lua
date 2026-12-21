@@ -4,8 +4,6 @@ describe("init", function()
 
 	before_each(function()
 		helpers.reset_oil_git_modules()
-		pcall(vim.api.nvim_del_augroup_by_name, "OilGitStatus")
-		pcall(vim.api.nvim_del_augroup_by_name, "OilGitDeferredInit")
 		oil_git = require("oil-git")
 	end)
 
@@ -65,8 +63,7 @@ describe("init", function()
 		it("should create autocmds for oil://* pattern", function()
 			oil_git.setup({})
 
-			local events_to_check =
-				{ "BufEnter", "TextChanged", "FocusGained", "BufDelete" }
+			local events_to_check = { "BufEnter", "BufUnload", "BufWipeout" }
 			for _, event in ipairs(events_to_check) do
 				local autocmds = vim.api.nvim_get_autocmds({
 					group = "OilGitStatus",
@@ -180,7 +177,7 @@ describe("init", function()
 
 			before_each(function()
 				colorscheme = vim.g.colors_name or "default"
-				added_hl = vim.api.nvim_get_hl(0, { name = "OilGitAdded" })
+				added_hl = helpers.get_highlight("OilGitAdded")
 			end)
 
 			after_each(function()
@@ -196,7 +193,7 @@ describe("init", function()
 
 				vim.cmd("colorscheme default")
 
-				local hl = vim.api.nvim_get_hl(0, { name = "OilGitAdded" })
+				local hl = helpers.get_highlight("OilGitAdded")
 				assert.equals(0x123456, hl.fg)
 			end)
 		end)
@@ -351,57 +348,96 @@ describe("init", function()
 		end)
 	end)
 
-	if pcall(require, "oil") then
-		describe("oil.nvim integration", function()
-			local repo_dir
+	describe("refreshing visible worktrees", function()
+		local api = vim.api
+		local repo, buf
+		local ns = api.nvim_create_namespace("oil_git_status")
 
-			before_each(function()
-				repo_dir = helpers.create_temp_git_repo()
-				helpers.create_file(repo_dir, "test.lua", "-- content")
-			end)
+		local function wait_group(group)
+			assert.is_true(
+				helpers.wait_for(function()
+					local marks = api.nvim_buf_get_extmarks(buf, ns, 0, -1, {
+						details = true,
+					})
+					return #marks == 1 and marks[1][4].hl_group == group
+				end),
+				group
+			)
+		end
 
-			after_each(function()
-				helpers.close_oil_buffers()
-				helpers.cleanup(repo_dir)
-			end)
-
-			it("should apply highlights when entering oil buffer", function()
-				oil_git.setup({})
-
-				local oil = require("oil")
-				oil.open(repo_dir)
-
-				local ready = helpers.wait_for(function()
-					return vim.bo.filetype == "oil"
-				end, 2000)
-
-				if ready then
-					vim.wait(500, function()
-						return false
-					end, 50)
-
-					local bufnr = vim.api.nvim_get_current_buf()
-					local count = helpers.count_extmarks(bufnr)
-					assert.is_true(count >= 1)
-				end
-			end)
-
-			it("should refresh highlights in oil buffer", function()
-				oil_git.setup({})
-
-				local oil = require("oil")
-				oil.open(repo_dir)
-
-				local ready = helpers.wait_for(function()
-					return vim.bo.filetype == "oil"
-				end, 2000)
-
-				if ready then
-					assert.has_no.errors(function()
-						oil_git.refresh()
-					end)
-				end
-			end)
+		before_each(function()
+			repo = helpers.create_temp_git_repo()
+			helpers.create_file(repo, "test.lua", "one")
+			oil_git.setup()
+			buf = helpers.open_oil(repo, "test.lua")
+			wait_group("OilGitUntracked")
 		end)
-	end
+
+		after_each(function()
+			vim.cmd("silent! only!")
+			helpers.close_oil_buffers()
+			local file = vim.fn.bufnr(repo .. "/test.lua")
+			if file ~= -1 then
+				api.nvim_buf_delete(file, { force = true })
+			end
+			helpers.cleanup(repo)
+		end)
+
+		it("forces fresh status within the cache TTL", function()
+			helpers.stage_file(repo, "test.lua")
+			oil_git.refresh()
+			wait_group("OilGitAdded")
+		end)
+
+		it("refreshes a non-current split after a file write", function()
+			helpers.stage_file(repo, "test.lua")
+			helpers.commit(repo, "initial")
+			vim.cmd("vsplit " .. vim.fn.fnameescape(repo .. "/test.lua"))
+			api.nvim_buf_set_lines(0, 0, -1, false, { "two" })
+			vim.cmd("silent write")
+			wait_group("OilGitModifiedUnstaged")
+			helpers.stage_file(repo, "test.lua")
+			api.nvim_exec_autocmds("User", {
+				pattern = "GitSignsUpdate",
+				data = { buffer = api.nvim_get_current_buf() },
+			})
+			wait_group("OilGitModifiedStaged")
+		end)
+
+		it("targets the OilEnter payload, not the focused buffer", function()
+			vim.cmd("vnew")
+			helpers.stage_file(repo, "test.lua")
+			require("oil-git.git").invalidate_cache()
+			api.nvim_exec_autocmds("User", {
+				pattern = "OilEnter",
+				data = { buf = buf },
+			})
+			wait_group("OilGitAdded")
+			assert.equals(0, helpers.count_extmarks(0))
+		end)
+
+		it(
+			"reconfigures event subscriptions without resetting modules",
+			function()
+				oil_git.setup({ ignore_gitsigns_update = true })
+				assert.equals(
+					0,
+					vim.fn.exists("#OilGitStatus#User#GitSignsUpdate")
+				)
+				oil_git.setup({ ignore_gitsigns_update = false })
+				helpers.stage_file(repo, "test.lua")
+				api.nvim_exec_autocmds("User", { pattern = "GitSignsUpdate" })
+				wait_group("OilGitAdded")
+			end
+		)
+
+		for _, event in ipairs({ "TermClose", "FocusGained" }) do
+			it("refreshes on " .. event .. " from another split", function()
+				vim.cmd("vnew")
+				helpers.stage_file(repo, "test.lua")
+				api.nvim_exec_autocmds(event, { group = "OilGitStatus" })
+				wait_group("OilGitAdded")
+			end)
+		end
+	end)
 end)

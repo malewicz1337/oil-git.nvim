@@ -1,607 +1,472 @@
 describe("highlights", function()
-	local highlights
-	local config
 	local helpers = require("tests.helpers")
+	local oil = require("oil")
+	local api = vim.api
+	local uv = vim.uv or vim.loop
+	local plugin, highlights, repo
+	local status_ns = api.nvim_create_namespace("oil_git_status")
+	local branch_ns = api.nvim_create_namespace("oil_git_branch")
+	local get_entry = oil.get_entry_on_line
+	local set_mark = api.nvim_buf_set_extmark
+	local clear_ns = api.nvim_buf_clear_namespace
+	local hrtime, spawn = uv.hrtime, uv.spawn
+
+	local function marks(buf, ns)
+		return api.nvim_buf_get_extmarks(buf, ns or status_ns, 0, -1, {
+			details = true,
+		})
+	end
+
+	local function sign_text(buf)
+		if vim.fn.has("nvim-0.9") == 1 then
+			return vim.trim(marks(buf)[1][4].sign_text)
+		end
+		-- Neovim 0.8 renders signs but omits them from extmark details.
+		vim.cmd("redraw")
+		local pos = vim.fn.win_screenpos(0)
+		return vim.fn.screenstring(pos[1], pos[2])
+	end
+
+	local function marked_names(buf)
+		local result = {}
+		local lines = api.nvim_buf_get_lines(buf, 0, -1, true)
+		for _, mark in ipairs(marks(buf)) do
+			local line = lines[mark[2] + 1]
+			if line then
+				local name = line:sub(mark[3] + 1, mark[4].end_col)
+				result[name] = mark[4].hl_group
+			end
+		end
+		return result
+	end
+
+	local function expect_names(buf, expected)
+		local ready = helpers.wait_for(function()
+			return vim.deep_equal(expected, marked_names(buf))
+		end)
+		assert.same(expected, marked_names(buf))
+		assert.is_true(ready)
+	end
+
+	local function open_file(opts)
+		helpers.create_file(repo, "file.lua", "initial")
+		plugin.setup(opts)
+		local buf = helpers.open_oil(repo, "file.lua")
+		expect_names(buf, { ["file.lua"] = "OilGitUntracked" })
+		return buf
+	end
 
 	before_each(function()
 		helpers.reset_oil_git_modules()
-		config = require("oil-git.config")
-		config.setup({})
+		plugin = require("oil-git")
 		highlights = require("oil-git.highlights")
 	end)
 
-	local function get_status_extmarks(bufnr)
-		local ns_id = vim.api.nvim_create_namespace("oil_git_status_" .. bufnr)
-		local ok, extmarks = pcall(
-			vim.api.nvim_buf_get_extmarks,
-			bufnr,
-			ns_id,
-			0,
-			-1,
-			{ details = true }
-		)
-		if not ok then
-			return {}
-		end
-		return extmarks
-	end
-
-	local function get_branch_extmarks(bufnr)
-		local ns_id = vim.api.nvim_create_namespace("oil_git_branch_" .. bufnr)
-		local ok, extmarks = pcall(
-			vim.api.nvim_buf_get_extmarks,
-			bufnr,
-			ns_id,
-			0,
-			-1,
-			{ details = true }
-		)
-		if not ok then
-			return {}
-		end
-		return extmarks
-	end
-
 	after_each(function()
+		uv.hrtime, uv.spawn = hrtime, spawn
+		oil.get_entry_on_line = get_entry
+		api.nvim_buf_set_extmark = set_mark
+		api.nvim_buf_clear_namespace = clear_ns
+		vim.cmd("silent! only!")
 		helpers.close_oil_buffers()
+		helpers.cleanup(repo)
 	end)
 
-	describe("setup", function()
-		it("should create highlight groups that don't exist", function()
-			vim.cmd("highlight clear OilGitAdded")
-			vim.cmd("highlight clear OilGitModified")
-			vim.cmd("highlight clear OilGitModifiedStaged")
-			vim.cmd("highlight clear OilGitModifiedUnstaged")
-			vim.cmd("highlight clear OilGitBranch")
-			vim.cmd("highlight clear OilGitDeleted")
-
-			highlights.setup()
-
-			local groups = {
-				"OilGitAdded",
-				"OilGitModified",
-				"OilGitModifiedStaged",
-				"OilGitModifiedUnstaged",
-				"OilGitBranch",
-				"OilGitDeleted",
-				"OilGitRenamed",
-				"OilGitUntracked",
-				"OilGitIgnored",
-				"OilGitConflict",
-				"OilGitCopied",
-			}
-			for _, group in ipairs(groups) do
-				assert.equals(
-					1,
-					vim.fn.hlexists(group),
-					group .. " should exist"
-				)
-			end
-		end)
-
-		it("should not overwrite existing highlight groups", function()
-			vim.api.nvim_set_hl(0, "OilGitAdded", { fg = "#123456" })
-
-			highlights.setup()
-
-			local hl = vim.api.nvim_get_hl(0, { name = "OilGitAdded" })
-			assert.equals(0x123456, hl.fg)
-		end)
-
-		it("should restore cleared highlight groups", function()
-			vim.api.nvim_set_hl(0, "OilGitAdded", { fg = "#123456" })
+	describe("highlight groups", function()
+		it("restores cleared groups and preserves user colors", function()
+			api.nvim_set_hl(0, "OilGitAdded", { fg = "#123456" })
+			plugin.setup()
+			assert.equals(0x123456, helpers.get_highlight("OilGitAdded").fg)
 			vim.cmd("hi clear OilGitAdded")
-
-			assert.equals(1, vim.fn.hlexists("OilGitAdded"))
-			local cleared_hl = vim.api.nvim_get_hl(0, { name = "OilGitAdded" })
-			assert.is_nil(cleared_hl.fg)
-
+			assert.is_nil(helpers.get_highlight("OilGitAdded").fg)
 			highlights.setup()
+			assert.is_not_nil(helpers.get_highlight("OilGitAdded").fg)
+		end)
 
-			local restored_hl = vim.api.nvim_get_hl(0, { name = "OilGitAdded" })
-			assert.is_not_nil(restored_hl.fg)
+		it("preserves terminal colors and links with matching RGB", function()
+			api.nvim_set_hl(0, "OilGitAdded", {})
+			api.nvim_set_hl(0, "OilGitRenamed", {})
+			plugin.setup()
+			api.nvim_set_hl(0, "OilGitAdded", { fg = "#a6e3a1", ctermfg = 4 })
+			api.nvim_set_hl(0, "ProviderColor", { fg = "#cba6f7" })
+			api.nvim_set_hl(0, "OilGitRenamed", { link = "ProviderColor" })
+			plugin.setup({ highlights = { OilGitRenamed = { fg = "#123456" } } })
+			local id = vim.fn.hlID
+			assert.equals(
+				"4",
+				vim.fn.synIDattr(id("OilGitAdded"), "fg", "cterm")
+			)
+			assert.equals(
+				id("ProviderColor"),
+				vim.fn.synIDtrans(id("OilGitRenamed"))
+			)
+		end)
+
+		it("updates plugin-owned colors on repeated setup", function()
+			api.nvim_set_hl(0, "OilGitBranch", {})
+			plugin.setup()
+			plugin.setup({ highlights = { OilGitBranch = { fg = "#123456" } } })
+			assert.equals(0x123456, helpers.get_highlight("OilGitBranch").fg)
+			api.nvim_set_hl(0, "OilGitBranch", { fg = "#223344" })
+			plugin.setup()
+			assert.equals(0x223344, helpers.get_highlight("OilGitBranch").fg)
 		end)
 	end)
 
-	describe("clear", function()
-		it("should not error on any buffer type", function()
-			local bufnr = vim.api.nvim_create_buf(false, true)
-			vim.api.nvim_set_current_buf(bufnr)
-
-			assert.has_no.errors(function()
-				highlights.clear(bufnr)
-			end)
-
-			assert.has_no.errors(function()
-				highlights.clear({ buf = bufnr })
-			end)
-
-			vim.api.nvim_buf_delete(bufnr, { force = true })
-			assert.has_no.errors(function()
-				highlights.clear(bufnr)
-			end)
+	describe("Oil rendering", function()
+		before_each(function()
+			repo = helpers.create_temp_git_repo()
 		end)
-	end)
 
-	describe("namespace management", function()
-		it("should not accumulate extmarks when switching buffers", function()
-			local bufnr1 = vim.api.nvim_create_buf(false, true)
-			local bufnr2 = vim.api.nvim_create_buf(false, true)
-
-			local ns1 = vim.api.nvim_create_namespace("oil_git_test_ns1")
-			local ns2 = vim.api.nvim_create_namespace("oil_git_test_ns2")
-
-			vim.api.nvim_buf_set_lines(
-				bufnr1,
-				0,
-				-1,
-				false,
-				{ "line1", "line2" }
-			)
-			vim.api.nvim_buf_set_extmark(bufnr1, ns1, 0, 0, {
-				virt_text = { { " +", "OilGitAdded" } },
-				virt_text_pos = "eol",
-			})
-
-			vim.api.nvim_buf_set_lines(
-				bufnr2,
-				0,
-				-1,
-				false,
-				{ "line1", "line2" }
-			)
-			vim.api.nvim_buf_set_extmark(bufnr2, ns2, 0, 0, {
-				virt_text = { { " ~", "OilGitModified" } },
-				virt_text_pos = "eol",
-			})
-
-			vim.api.nvim_buf_clear_namespace(bufnr1, ns1, 0, -1)
-
-			local extmarks1 =
-				vim.api.nvim_buf_get_extmarks(bufnr1, ns1, 0, -1, {})
-			assert.equals(0, #extmarks1)
-
-			local extmarks2 =
-				vim.api.nvim_buf_get_extmarks(bufnr2, ns2, 0, -1, {})
-			assert.equals(1, #extmarks2)
-
-			vim.api.nvim_buf_delete(bufnr1, { force = true })
-			vim.api.nvim_buf_delete(bufnr2, { force = true })
-		end)
-	end)
-
-	describe("integration with oil.nvim", function()
-		local oil_available = pcall(require, "oil")
-
-		if oil_available then
-			it(
-				"should apply highlights to oil buffer with git status",
-				function()
-					local repo_dir = helpers.create_temp_git_repo()
-					helpers.create_file(
-						repo_dir,
-						"untracked.lua",
-						"-- untracked"
-					)
-					helpers.create_and_commit_file(
-						repo_dir,
-						"committed.lua",
-						"-- committed"
-					)
-					helpers.create_file(
-						repo_dir,
-						"committed.lua",
-						"-- modified"
-					)
-
-					local oil = require("oil")
-					oil.open(repo_dir)
-
-					local ready = helpers.wait_for(function()
-						return vim.bo.filetype == "oil"
-					end, 2000)
-
-					if ready then
-						local bufnr = vim.api.nvim_get_current_buf()
-						highlights.apply()
-
-						vim.wait(1000, function()
-							return false
-						end, 100)
-
-						assert.is_true(vim.api.nvim_buf_is_valid(bufnr))
-					end
-
-					helpers.close_oil_buffers()
-					helpers.cleanup(repo_dir)
-				end
-			)
-
-			describe("signcolumn callback", function()
-				local repo_dir
-
-				before_each(function()
-					repo_dir = helpers.create_temp_git_repo()
-					helpers.create_and_commit_file(
-						repo_dir,
-						"file.lua",
-						"-- committed"
-					)
-					helpers.create_file(repo_dir, "file.lua", "-- modified")
-					helpers.wait_for(function()
-						return helpers.get_git_status(repo_dir) ~= ""
-					end, 1000)
-				end)
-
-				after_each(function()
-					helpers.close_oil_buffers()
-					helpers.cleanup(repo_dir)
-				end)
-
-				it(
-					"should respect false callback and avoid sign_text",
-					function()
-						config.setup({
-							symbol_position = "signcolumn",
-							can_use_signcolumn = function()
-								return false
-							end,
-						})
-						highlights.setup()
-
-						local oil = require("oil")
-						oil.open(repo_dir)
-
-						local ready = helpers.wait_for(function()
-							return vim.bo.filetype == "oil"
-						end, 2000)
-
-						if not ready then
-							return
-						end
-
-						local bufnr = vim.api.nvim_get_current_buf()
-						helpers.wait_for_oil_entries(bufnr, 2000)
-						highlights.apply(bufnr, repo_dir .. "/")
-
-						local has_marks = helpers.wait_for(function()
-							return #get_status_extmarks(bufnr) > 0
-						end, 2000)
-						assert.is_true(has_marks)
-
-						local marks = get_status_extmarks(bufnr)
-						local has_sign = false
-						local has_virt = false
-
-						for _, mark in ipairs(marks) do
-							local details = mark[4] or {}
-							if details.sign_text then
-								has_sign = true
-							end
-							if details.virt_text then
-								has_virt = true
-							end
-						end
-
-						assert.is_false(has_sign)
-						assert.is_true(has_virt)
-					end
-				)
-
-				it("should not crash when callback throws", function()
-					config.setup({
-						symbol_position = "signcolumn",
-						can_use_signcolumn = function()
-							error("callback failure")
-						end,
-					})
-					highlights.setup()
-
-					local oil = require("oil")
-					oil.open(repo_dir)
-
-					local ready = helpers.wait_for(function()
-						return vim.bo.filetype == "oil"
-					end, 2000)
-
-					if not ready then
-						return
-					end
-
-					local bufnr = vim.api.nvim_get_current_buf()
-					helpers.wait_for_oil_entries(bufnr, 2000)
-
-					assert.has_no.errors(function()
-						highlights.apply(bufnr, repo_dir .. "/")
-					end)
-				end)
-			end)
-
-			describe("untracked and ignored inheritance", function()
-				local repo_dir
-
-				before_each(function()
-					repo_dir = helpers.create_temp_git_repo()
-					helpers.create_directory(repo_dir, "untracked_dir")
-					helpers.create_file(
-						repo_dir,
-						"untracked_dir/file1.lua",
-						"content"
-					)
-					helpers.create_directory(repo_dir, "untracked_dir/subdir")
-					helpers.create_file(
-						repo_dir,
-						"untracked_dir/subdir/nested.lua",
-						"content"
-					)
-					helpers.create_gitignore(repo_dir, { "ignored_dir/" })
-					helpers.stage_file(repo_dir, ".gitignore")
-					helpers.commit(repo_dir, "add gitignore")
-					helpers.create_directory(repo_dir, "ignored_dir")
-					helpers.create_file(
-						repo_dir,
-						"ignored_dir/file1.lua",
-						"content"
-					)
-				end)
-
-				after_each(function()
-					helpers.close_oil_buffers()
-					helpers.cleanup(repo_dir)
-				end)
-
-				it("should show status for files in untracked dirs", function()
-					local oil = require("oil")
-					oil.open(repo_dir .. "/untracked_dir")
-
-					local ready = helpers.wait_for(function()
-						return vim.bo.filetype == "oil"
-					end, 2000)
-
-					if ready then
-						local bufnr = vim.api.nvim_get_current_buf()
-						helpers.wait_for_oil_entries(bufnr, 2000)
-						highlights.apply(bufnr, repo_dir .. "/untracked_dir/")
-
-						local has_extmarks = helpers.wait_for(function()
-							return helpers.count_extmarks(bufnr) > 0
-						end, 2000)
-
-						assert.is_true(
-							has_extmarks,
-							"Expected extmarks for untracked files"
-						)
-					end
-				end)
-
-				it(
-					"should inherit ignored status inside ignored dirs",
-					function()
-						require("oil-git").setup({ show_ignored_files = true })
-						local oil = require("oil")
-						oil.open(repo_dir .. "/ignored_dir")
-
-						local ready = helpers.wait_for(function()
-							return vim.bo.filetype == "oil"
-						end, 2000)
-						assert.is_true(ready)
-
-						local bufnr = vim.api.nvim_get_current_buf()
-						helpers.wait_for_oil_entries(bufnr, 2000)
-						highlights.apply(bufnr, repo_dir .. "/ignored_dir/")
-
-						local has_ignored = helpers.wait_for(function()
-							for _, mark in ipairs(get_status_extmarks(bufnr)) do
-								local details = mark[4] or {}
-								if details.hl_group == "OilGitIgnored" then
-									return true
-								end
-								local virt_text = details.virt_text
-								if
-									virt_text
-									and virt_text[1]
-									and virt_text[1][2] == "OilGitIgnored"
-								then
-									return true
-								end
-							end
-							return false
-						end, 2000)
-
-						assert.is_true(has_ignored)
-					end
-				)
-			end)
-
-			describe("navigation and symbol accumulation", function()
-				local repo_dir
-
-				before_each(function()
-					repo_dir = helpers.create_temp_git_repo()
-					helpers.create_directory(repo_dir, "dir_a")
-					helpers.create_file(repo_dir, "dir_a/file.lua", "content")
-					helpers.create_directory(repo_dir, "dir_b")
-					helpers.create_file(repo_dir, "dir_b/file.lua", "content")
-				end)
-
-				after_each(function()
-					helpers.close_oil_buffers()
-					helpers.cleanup(repo_dir)
-				end)
-
-				it("should clear old namespace on new apply", function()
-					local oil = require("oil")
-					oil.open(repo_dir .. "/dir_a")
-
-					local ready = helpers.wait_for(function()
-						return vim.bo.filetype == "oil"
-					end, 2000)
-
-					if not ready then
-						return
-					end
-
-					local bufnr = vim.api.nvim_get_current_buf()
-
-					highlights.apply(bufnr, repo_dir .. "/dir_a/")
-					vim.wait(500, function()
-						return false
-					end, 50)
-
-					local count_after_first = helpers.count_extmarks(bufnr)
-
-					highlights.apply(bufnr, repo_dir .. "/dir_a/")
-					vim.wait(500, function()
-						return false
-					end, 50)
-
-					local count_after_second = helpers.count_extmarks(bufnr)
-
-					assert.equals(count_after_first, count_after_second)
-				end)
-
-				it("should track namespaces per buffer", function()
-					local oil = require("oil")
-
-					oil.open(repo_dir .. "/dir_a")
-					helpers.wait_for(function()
-						return vim.bo.filetype == "oil"
-					end, 2000)
-
-					local bufnr_a = vim.api.nvim_get_current_buf()
-					highlights.apply(bufnr_a, repo_dir .. "/dir_a/")
-					vim.wait(500, function()
-						return false
-					end, 50)
-
-					vim.cmd("tabnew")
-					oil.open(repo_dir .. "/dir_b")
-					helpers.wait_for(function()
-						return vim.bo.filetype == "oil"
-					end, 2000)
-
-					local bufnr_b = vim.api.nvim_get_current_buf()
-					highlights.apply(bufnr_b, repo_dir .. "/dir_b/")
-					vim.wait(500, function()
-						return false
-					end, 50)
-
-					local count_b_before = helpers.count_extmarks(bufnr_b)
-
-					highlights.clear(bufnr_a)
-
-					local count_a_after = helpers.count_extmarks(bufnr_a)
-					local count_b_after = helpers.count_extmarks(bufnr_b)
-
-					assert.equals(0, count_a_after)
-					assert.equals(count_b_before, count_b_after)
-
-					vim.cmd("tabclose")
-				end)
-
-				it(
-					"should not accumulate extmarks on repeated apply",
-					function()
-						local oil = require("oil")
-						oil.open(repo_dir .. "/dir_a")
-
-						local ready = helpers.wait_for(function()
-							return vim.bo.filetype == "oil"
-						end, 2000)
-
-						if not ready then
-							return
-						end
-
-						local bufnr = vim.api.nvim_get_current_buf()
-
-						for _ = 1, 10 do
-							highlights.apply(bufnr, repo_dir .. "/dir_a/")
-							vim.wait(100, function()
-								return false
-							end, 10)
-						end
-
-						vim.wait(500, function()
-							return false
-						end, 50)
-
-						local final_count = helpers.count_extmarks(bufnr)
-						assert.is_true(final_count <= 2)
-					end
-				)
-			end)
-		end
-	end)
-
-	describe("empty git status handling", function()
-		it("should show branch when enabled", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_and_commit_file(repo_dir, "file.lua", "content")
-			require("oil-git").setup({ show_branch = true })
-
-			if pcall(require, "oil") then
-				local oil = require("oil")
-				oil.open(repo_dir)
-
-				local ready = helpers.wait_for(function()
-					return vim.bo.filetype == "oil"
-				end, 2000)
-
-				if ready then
-					local bufnr = vim.api.nvim_get_current_buf()
-					highlights.apply(bufnr, repo_dir .. "/")
-
-					local has_branch = helpers.wait_for(function()
-						return #get_branch_extmarks(bufnr) > 0
-					end, 2000)
-					assert.is_true(has_branch)
-
-					local branch_marks = get_branch_extmarks(bufnr)
-					local branch_details = branch_marks[1][4] or {}
-					assert.is_table(branch_details.virt_text)
-					assert.equals(
-						"OilGitBranch",
-						branch_details.virt_text[1][2]
-					)
-
-					local count = helpers.count_extmarks(bufnr)
-					assert.equals(0, count)
-				end
-
-				helpers.close_oil_buffers()
+		it("leaves unchanged rows and branch untouched on refresh", function()
+			local buf = open_file({ show_branch = true })
+			assert.is_true(helpers.wait_for(function()
+				return #marks(buf, branch_ns) == 1
+			end))
+			local reads, writes, clears = 0, 0, 0
+			oil.get_entry_on_line = function(...)
+				reads = reads + 1
+				return get_entry(...)
 			end
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should not show branch by default", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_and_commit_file(repo_dir, "file.lua", "content")
-
-			if pcall(require, "oil") then
-				local oil = require("oil")
-				oil.open(repo_dir)
-
-				local ready = helpers.wait_for(function()
-					return vim.bo.filetype == "oil"
-				end, 2000)
-
-				if ready then
-					local bufnr = vim.api.nvim_get_current_buf()
-					highlights.apply(bufnr, repo_dir .. "/")
-
-					vim.wait(500, function()
-						return false
-					end, 50)
-
-					assert.equals(0, #get_branch_extmarks(bufnr))
+			api.nvim_buf_set_extmark = function(b, ns, ...)
+				if ns == status_ns or ns == branch_ns then
+					writes = writes + 1
 				end
-
-				helpers.close_oil_buffers()
+				return set_mark(b, ns, ...)
 			end
-
-			helpers.cleanup(repo_dir)
+			api.nvim_buf_clear_namespace = function(b, ns, ...)
+				if ns == status_ns or ns == branch_ns then
+					clears = clears + 1
+				end
+				return clear_ns(b, ns, ...)
+			end
+			for _ = 1, 10 do
+				highlights.apply(buf)
+			end
+			assert.same({ 0, 0, 0 }, { reads, writes, clears })
+			helpers.stage_file(repo, "file.lua")
+			plugin.refresh()
+			expect_names(buf, { ["file.lua"] = "OilGitAdded" })
+			assert.same({ 0, 1, 0 }, { reads, writes, clears })
 		end)
+
+		it(
+			"paints visible rows first and stops pending work on wipe",
+			function()
+				for i = 1, 384 do
+					helpers.create_file(repo, ("%03d"):format(i))
+				end
+				local buf = helpers.open_oil(repo, "384")
+				assert.is_true(helpers.wait_for(function()
+					return helpers.count_extmarks(buf) == 384
+				end))
+				vim.cmd("normal! Gzb")
+				vim.cmd("redraw")
+				local timers = #vim.fn.timer_info()
+				plugin.setup({ symbols = { file = { untracked = "U" } } })
+				local elapsed = 0
+				uv.hrtime = function()
+					elapsed = elapsed + 100000000
+					return elapsed
+				end
+				highlights.apply(buf)
+				uv.hrtime = hrtime
+				local during = marks(buf)
+				assert.equals(" U", during[384][4].virt_text[1][1])
+				assert.equals(" ?", during[1][4].virt_text[1][1])
+				assert.equals(timers + 1, #vim.fn.timer_info())
+				api.nvim_buf_delete(buf, { force = true })
+				assert.equals(timers, #vim.fn.timer_info())
+			end
+		)
+
+		it("skips status collection in branch-only mode", function()
+			helpers.create_file(repo, "untracked.txt")
+			local calls = 0
+			uv.spawn = function(cmd, opts, cb)
+				if cmd == "git" and vim.tbl_contains(opts.args, "status") then
+					calls = calls + 1
+				end
+				return spawn(cmd, opts, cb)
+			end
+			plugin.setup({
+				show_branch = true,
+				show_file_highlights = false,
+				show_directory_highlights = false,
+				symbol_position = "none",
+			})
+			local buf = helpers.open_oil(repo, "untracked.txt")
+			assert.is_true(helpers.wait_for(function()
+				return #marks(buf, branch_ns) == 1
+			end))
+			assert.equals(0, calls)
+			assert.equals(0, #marks(buf))
+			plugin.setup()
+			expect_names(buf, { ["untracked.txt"] = "OilGitUntracked" })
+			assert.equals(1, calls)
+		end)
+
+		it("changes one row without replacing its neighbors", function()
+			helpers.create_file(repo, "other.txt", "other")
+			helpers.create_file(repo, "sample.txt", "before")
+			local buf = helpers.open_oil(repo, "sample.txt")
+			expect_names(buf, {
+				["other.txt"] = "OilGitUntracked",
+				["sample.txt"] = "OilGitUntracked",
+			})
+			local before = marks(buf)
+			helpers.stage_file(repo, "sample.txt")
+			plugin.refresh()
+			expect_names(buf, {
+				["other.txt"] = "OilGitUntracked",
+				["sample.txt"] = "OilGitAdded",
+			})
+			local after = marks(buf)
+			assert.same(before[1], after[1])
+			assert.equals(before[2][1], after[2][1])
+			assert.equals(" +", after[2][4].virt_text[1][1])
+		end)
+
+		it(
+			"keeps correct marks on failure and ignores late completions",
+			function()
+				local buf = open_file()
+				local git = require("oil-git.git")
+				local original = git.get_status_async
+				local callbacks = {}
+				git.get_status_async = function(_, callback)
+					table.insert(callbacks, callback)
+				end
+				highlights.apply(buf)
+				highlights.apply(buf)
+				git.get_status_async = original
+				callbacks[2](nil, nil, nil, "read failed")
+				callbacks[1]({}, nil, repo)
+				assert.equals("OilGitUntracked", marks(buf)[1][4].hl_group)
+				helpers.stage_file(repo, "file.lua")
+				helpers.commit(repo, "clean")
+				plugin.refresh()
+				assert.is_true(helpers.wait_for(function()
+					return #marks(buf) == 0
+				end))
+			end
+		)
+
+		it(
+			"matches exact filename bytes, directory suffixes and links",
+			function()
+				helpers.create_file(repo, "0", "zero")
+				helpers.create_file(repo, "dir/a", "x")
+				helpers.create_file(repo, "文 space", "unicode")
+				assert(uv.fs_symlink("0", repo .. "/alias"))
+				local buf = helpers.open_oil(repo, "alias")
+				expect_names(buf, {
+					["0"] = "OilGitUntracked",
+					["dir/"] = "OilGitUntracked",
+					["文 space"] = "OilGitUntracked",
+					alias = "OilGitUntracked",
+				})
+				local lines = api.nvim_buf_get_lines(buf, 0, -1, true)
+				for _, mark in ipairs(marks(buf)) do
+					local line = lines[mark[2] + 1]
+					if
+						line:sub(-2) == " 0" and not line:find(" -> ", 1, true)
+					then
+						assert.equals(#line - 1, mark[3])
+					end
+				end
+			end
+		)
+
+		it("follows pending edits, ignoring new unsaved entries", function()
+			local buf = open_file({ debounce_ms = 1 })
+			local line = api.nvim_buf_get_lines(buf, 0, 1, true)[1]
+			local renamed = line:gsub("file%.lua$", "other.lua")
+			api.nvim_buf_set_lines(buf, 0, 1, true, { "new.lua", renamed })
+			expect_names(buf, { ["other.lua"] = "OilGitUntracked" })
+			assert.equals(1, marks(buf)[1][2])
+			assert.equals(1, #marks(buf))
+		end)
+
+		it("tracks untracked and ignored descendants in both modes", function()
+			helpers.create_gitignore(repo, { "*.log", "cache/" })
+			helpers.create_file(repo, "new/debug.log", "log")
+			helpers.create_file(repo, "new/cache/a", "ignored")
+			helpers.create_file(repo, "new/source", "visible")
+			local buf = helpers.open_oil(repo .. "/new", "source")
+			expect_names(buf, { source = "OilGitUntracked" })
+			for _, show in ipairs({
+				{ true, false },
+				{ true, true },
+				{ false, true },
+				{ false, false },
+			}) do
+				plugin.setup({
+					show_ignored_files = show[1],
+					show_ignored_directories = show[2],
+				})
+				local expected = { source = "OilGitUntracked" }
+				if show[1] then
+					expected["debug.log"] = "OilGitIgnored"
+				end
+				if show[2] then
+					expected["cache/"] = "OilGitIgnored"
+				end
+				expect_names(buf, expected)
+			end
+		end)
+
+		it("keeps branch visibility independent of clean status", function()
+			helpers.create_and_commit_file(repo, "file.lua", "test")
+			local buf = helpers.open_oil(repo, "file.lua")
+			assert.equals(0, #marks(buf, branch_ns))
+			plugin.setup({ show_branch = true, branch_format = "branch: %s" })
+			assert.is_true(helpers.wait_for(function()
+				return #marks(buf, branch_ns) == 1
+			end))
+			local branch =
+				vim.trim(helpers.git(repo, "symbolic-ref", "--short", "HEAD"))
+			local text = marks(buf, branch_ns)[1][4].virt_text[1]
+			assert.same({ " branch: " .. branch, "OilGitBranch" }, text)
+			assert.equals(0, #marks(buf))
+			plugin.setup()
+			assert.is_true(helpers.wait_for(function()
+				return #marks(buf, branch_ns) == 0
+			end))
+		end)
+
+		it("clears only the selected buffer in shared namespaces", function()
+			helpers.create_file(repo, "one/a", "one")
+			helpers.create_file(repo, "two/b", "two")
+			local a = helpers.open_oil(repo .. "/one", "a")
+			expect_names(a, { a = "OilGitUntracked" })
+			vim.cmd("vnew")
+			local b = helpers.open_oil(repo .. "/two", "b")
+			expect_names(b, { b = "OilGitUntracked" })
+			highlights.clear(a)
+			assert.equals(0, #marks(a))
+			assert.equals(1, #marks(b))
+			api.nvim_buf_delete(a, { force = true })
+			highlights.clear(a)
+			assert.equals(1, #marks(b))
+		end)
+
+		it("restores signs before the first redraw on warm re-entry", function()
+			helpers.create_file(repo, "sub/child", "inside")
+			plugin.setup({
+				symbol_position = "signcolumn",
+				can_use_signcolumn = function()
+					return "yes:2"
+				end,
+			})
+			local parent = helpers.open_oil(repo, "sub")
+			expect_names(parent, { ["sub/"] = "OilGitUntracked" })
+			local child = helpers.open_oil(repo .. "/sub", "child")
+			expect_names(child, { child = "OilGitUntracked" })
+
+			local updates = 0
+			api.nvim_buf_set_extmark = function(buf, ns, ...)
+				if ns == status_ns and buf == parent then
+					updates = updates + 1
+				end
+				return set_mark(buf, ns, ...)
+			end
+			oil.open(repo)
+			assert.equals(parent, api.nvim_get_current_buf())
+			assert.equals("yes:2", vim.wo.signcolumn)
+			assert.equals("*", sign_text(parent))
+			highlights.apply(parent)
+			assert.equals(0, updates)
+		end)
+
+		it("reconciles varying sign policies without a text change", function()
+			local value = false
+			local calls = 0
+			local buf = open_file({
+				symbol_position = "signcolumn",
+				can_use_signcolumn = function()
+					calls = calls + 1
+					return value
+				end,
+			})
+			assert.is_true(calls > 0)
+			assert.equals(" ?", marks(buf)[1][4].virt_text[1][1])
+			assert.equals("no", vim.wo.signcolumn)
+			value = true
+			highlights.apply(buf)
+			assert.equals("yes", vim.wo.signcolumn)
+			assert.equals("?", sign_text(buf))
+			value = "invalid"
+			highlights.apply(buf)
+			assert.equals("no", vim.wo.signcolumn)
+			assert.equals(" ?", marks(buf)[1][4].virt_text[1][1])
+		end)
+
+		it(
+			"restores the original option in splits created after rendering",
+			function()
+				open_file({
+					symbol_position = "signcolumn",
+					can_use_signcolumn = function()
+						return "yes:2"
+					end,
+				})
+				local one = api.nvim_get_current_win()
+				vim.cmd("split")
+				local two = api.nvim_get_current_win()
+				assert.equals("yes:2", vim.wo[two].signcolumn)
+				plugin.setup({ symbol_position = "none" })
+				assert.is_true(helpers.wait_for(function()
+					return vim.wo[one].signcolumn == "no"
+						and vim.wo[two].signcolumn == "no"
+				end))
+			end
+		)
+
+		it("falls back to Oil policy when the callback fails", function()
+			local called
+			local buf = open_file({
+				symbol_position = "signcolumn",
+				can_use_signcolumn = function(b)
+					called = b
+					error("callback error")
+				end,
+			})
+			assert.equals(buf, called)
+			assert.equals(" ?", marks(buf)[1][4].virt_text[1][1])
+		end)
+
+		it(
+			"restores per-window sign columns without overwriting user changes",
+			function()
+				local buf = open_file()
+				local first = api.nvim_get_current_win()
+				vim.cmd("split")
+				local second = api.nvim_get_current_win()
+				vim.wo[first].signcolumn = "yes:3"
+				vim.wo[second].signcolumn = "auto:1-3"
+				plugin.setup({
+					symbol_position = "signcolumn",
+					symbols = { file = { untracked = "文a" } },
+					can_use_signcolumn = function()
+						return "yes:2"
+					end,
+				})
+				assert.is_true(helpers.wait_for(function()
+					return vim.wo[first].signcolumn == "yes:2"
+						and vim.wo[second].signcolumn == "yes:2"
+				end))
+				assert.equals("文", sign_text(buf))
+				vim.wo[second].signcolumn = "yes:5"
+				plugin.setup({ symbol_position = "none" })
+				assert.is_true(helpers.wait_for(function()
+					return vim.wo[first].signcolumn == "yes:3"
+				end))
+				assert.equals("yes:5", vim.wo[second].signcolumn)
+				local details = marks(buf)[1][4]
+				assert.is_nil(details.sign_text)
+				assert.is_nil(details.virt_text)
+			end
+		)
 	end)
 end)

@@ -54,6 +54,7 @@ local default_config = {
 }
 
 local config = {}
+local readonly
 
 local function apply_legacy_modified_highlights(opts, merged_config)
 	local user_highlights = opts.highlights or {}
@@ -76,15 +77,20 @@ local function apply_legacy_modified_highlights(opts, merged_config)
 	merged_config.highlights.OilGitModified = vim.deepcopy(legacy_modified)
 end
 
-local function make_readonly(t)
+local function make_readonly(t, proxies)
 	if type(t) ~= "table" then
 		return t
 	end
+	if proxies[t] then
+		return proxies[t]
+	end
 
 	local proxy = {}
+	proxies[t] = proxy
 	local mt = {
+		__metatable = false,
 		__index = function(_, k)
-			return make_readonly(t[k])
+			return make_readonly(t[k], proxies)
 		end,
 		__newindex = function()
 			error("Attempt to modify read-only config", 2)
@@ -93,7 +99,7 @@ local function make_readonly(t)
 			return function(_, k)
 				local nk, nv = next(t, k)
 				if nv ~= nil then
-					return nk, make_readonly(nv)
+					return nk, make_readonly(nv, proxies)
 				end
 			end,
 				nil,
@@ -107,13 +113,24 @@ local function make_readonly(t)
 end
 
 function M.setup(opts)
-	opts = opts or {}
-	config = vim.tbl_deep_extend("force", default_config, opts)
-	apply_legacy_modified_highlights(opts, config)
+	local merged = default_config
+	if opts then
+		merged = vim.tbl_deep_extend("force", default_config, opts)
+	end
+	-- Deep extension shares non-overlapping branches with both inputs.
+	local snapshot = vim.deepcopy(merged)
+	if opts then
+		apply_legacy_modified_highlights(opts, snapshot)
+	end
+	config = snapshot
+	readonly = nil
 end
 
 function M.get()
-	return make_readonly(config)
+	if not readonly then
+		readonly = make_readonly(config, {})
+	end
+	return readonly
 end
 
 function M.get_raw()
@@ -121,8 +138,8 @@ function M.get_raw()
 end
 
 function M.ensure()
-	if vim.tbl_isempty(config) then
-		config = vim.tbl_deep_extend("force", {}, default_config)
+	if not next(config) then
+		M.setup()
 	end
 end
 

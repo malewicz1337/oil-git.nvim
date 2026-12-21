@@ -2,7 +2,7 @@ local M = {}
 
 local constants = require("oil-git.constants")
 
-local STATUS_MAP = {
+local INDEX_STATUS_MAP = {
 	A = { constants.HIGHLIGHT_GROUPS.ADDED, "added", constants.PRIORITY.ADDED },
 	M = {
 		constants.HIGHLIGHT_GROUPS.MODIFIED_STAGED,
@@ -31,18 +31,20 @@ local STATUS_MAP = {
 	},
 }
 
+INDEX_STATUS_MAP.T = INDEX_STATUS_MAP.M
+
 local WORKTREE_STATUS_MAP = {
+	A = INDEX_STATUS_MAP.A,
+	C = INDEX_STATUS_MAP.C,
+	D = INDEX_STATUS_MAP.D,
+	R = INDEX_STATUS_MAP.R,
 	M = {
 		constants.HIGHLIGHT_GROUPS.MODIFIED_UNSTAGED,
 		"modified",
 		constants.PRIORITY.MODIFIED_UNSTAGED,
 	},
-	D = {
-		constants.HIGHLIGHT_GROUPS.DELETED,
-		"deleted",
-		constants.PRIORITY.DELETED,
-	},
 }
+WORKTREE_STATUS_MAP.T = WORKTREE_STATUS_MAP.M
 
 local SPECIAL_STATUS_MAP = {
 	["??"] = {
@@ -57,91 +59,41 @@ local SPECIAL_STATUS_MAP = {
 	},
 }
 
-local CONFLICT_PATTERNS = {
-	["AA"] = true,
-	["DD"] = true,
-	["UU"] = true,
-	["AU"] = true,
-	["UA"] = true,
-	["DU"] = true,
-	["UD"] = true,
-}
-
-local function is_conflict(status_code)
-	if #status_code < 2 then
-		return false
+local function resolve(status_code)
+	if not status_code or #status_code ~= 2 then
+		return nil
 	end
 
-	local first_char = status_code:sub(1, 1)
-	local second_char = status_code:sub(2, 2)
-
-	if first_char == "U" or second_char == "U" then
-		return true
+	local special = SPECIAL_STATUS_MAP[status_code]
+	if special then
+		return special
 	end
 
-	return CONFLICT_PATTERNS[status_code] or false
+	local index = status_code:sub(1, 1)
+	local worktree = status_code:sub(2, 2)
+	if
+		index == "U"
+		or worktree == "U"
+		or status_code == "AA"
+		or status_code == "DD"
+	then
+		return INDEX_STATUS_MAP.U
+	end
+
+	return INDEX_STATUS_MAP[index] or WORKTREE_STATUS_MAP[worktree]
 end
 
 function M.map(status_code, symbols)
-	if not status_code or #status_code < 2 then
+	local status = symbols and resolve(status_code)
+	if not status then
 		return nil, nil
 	end
-
-	if not symbols then
-		return nil, nil
-	end
-
-	if is_conflict(status_code) then
-		return constants.HIGHLIGHT_GROUPS.CONFLICT, symbols.conflict
-	end
-
-	local special = SPECIAL_STATUS_MAP[status_code]
-	if special then
-		return special[1], symbols[special[2]]
-	end
-
-	local first_char = status_code:sub(1, 1)
-	local index_status = STATUS_MAP[first_char]
-	if index_status then
-		return index_status[1], symbols[index_status[2]]
-	end
-
-	local second_char = status_code:sub(2, 2)
-	local worktree_status = WORKTREE_STATUS_MAP[second_char]
-	if worktree_status then
-		return worktree_status[1], symbols[worktree_status[2]]
-	end
-
-	return nil, nil
+	return status[1], symbols[status[2]]
 end
 
 function M.get_priority(status_code)
-	if not status_code or #status_code < 2 then
-		return constants.PRIORITY.NONE
-	end
-
-	if is_conflict(status_code) then
-		return constants.PRIORITY.CONFLICT
-	end
-
-	local special = SPECIAL_STATUS_MAP[status_code]
-	if special then
-		return special[3]
-	end
-
-	local first_char = status_code:sub(1, 1)
-	local index_status = STATUS_MAP[first_char]
-	if index_status then
-		return index_status[3]
-	end
-
-	local second_char = status_code:sub(2, 2)
-	local worktree_status = WORKTREE_STATUS_MAP[second_char]
-	if worktree_status then
-		return worktree_status[3]
-	end
-
-	return constants.PRIORITY.NONE
+	local status = resolve(status_code)
+	return status and status[3] or constants.PRIORITY.NONE
 end
 
 return M

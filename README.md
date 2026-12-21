@@ -26,48 +26,43 @@ Git status integration for [oil.nvim](https://github.com/stevearc/oil.nvim) - co
 
 ## Features
 
-- **File & directory highlighting** - Instant visual feedback based on git status.
+- **File & directory highlighting** - See Git changes in files and their parent directories.
 - **Status symbols** - Customizable symbols (added, modified, deleted, etc.) at the end of lines.
 - **Optional branch indicator** - Can show the current Git branch in oil buffers.
-- **Async & debounced** - Non-blocking execution ensures **zero lag even in massive repositories** with deep directory structures.
-- **Smart Refresh** - Auto-updates on buffer entry, file operations, and after closing terminal toggles (like LazyGit).
+- **Asynchronous refresh** - Oil buffers share Git requests for the same worktree. The first result can take longer in large repositories.
+
+## Requirements
+
+- Git 2.15 or newer on `PATH` (`--no-optional-locks` and `--porcelain=v1`).
+- Neovim 0.8 or newer and a compatible [oil.nvim](https://github.com/stevearc/oil.nvim#requirements):
+
+| Neovim | Oil branch |
+|--------|------------|
+| 0.8.x | [`nvim-0.8`](https://github.com/stevearc/oil.nvim/tree/nvim-0.8) |
+| 0.9.x | [`nvim-0.9`](https://github.com/stevearc/oil.nvim/tree/nvim-0.9) |
+| 0.10+ | `master` (default) |
 
 ## Installation
 
-**lazy.nvim** (no setup required):
-
-```lua
-{ "malewicz1337/oil-git.nvim", dependencies = { "stevearc/oil.nvim" } }
-```
-
-<details>
-<summary>With custom options (as oil.nvim dependency)</summary>
-
-This is how I use the plugin in my config:
+**Oil must be configured.** Only oil-git can be used without calling `setup()`.
+With **lazy.nvim**, `opts = {}` on Oil calls `require("oil").setup({})`.
+On older Neovim versions, set `branch` on the Oil dependency as shown above.
 
 ```lua
 {
-  "stevearc/oil.nvim",
+  "malewicz1337/oil-git.nvim",
+  lazy = false,
   dependencies = {
-    { "echasnovski/mini.icons", opts = {} },
-    {
-      "malewicz1337/oil-git.nvim",
-      dependencies = { "stevearc/oil.nvim" },
-      opts = {
-        show_file_highlights = true,
-        show_directory_highlights = false,
-        show_ignored_files = true,
-      },
-    },
+    { "stevearc/oil.nvim", opts = {} },
   },
-  config = function()
-    require("oil").setup({
-      ...
-    })
-  end,
+  -- Optional oil-git settings:
+  -- opts = { show_branch = true, show_ignored_files = true },
 }
 ```
-</details>
+
+If you already configure Oil, keep that configuration and use
+`dependencies = { "stevearc/oil.nvim" }` on oil-git. Do not also add oil-git
+as a dependency of Oil.
 
 <details>
 <summary>Other plugin managers</summary>
@@ -82,9 +77,18 @@ use { "malewicz1337/oil-git.nvim", requires = { "stevearc/oil.nvim" } }
 Plug 'stevearc/oil.nvim'
 Plug 'malewicz1337/oil-git.nvim'
 ```
+
+After loading the plugins, call `require("oil").setup({})` in Lua if you
+haven't configured Oil already. Select the matching Oil branch for Neovim
+0.8 or 0.9.
 </details>
 
 ## Configuration
+
+Calling `setup()` again replaces the previous options with the new ones
+merged over the defaults. To set both modified colors together, use
+`highlights.OilGitModified`; the individual staged and unstaged settings
+take precedence.
 
 All options with defaults:
 
@@ -138,19 +142,27 @@ When `symbol_position = "signcolumn"`, you can optionally provide
 - Return a string (for example `"yes:2"`) to force signcolumn symbols on and
   set the window `signcolumn` value when symbols are present.
 
+To reserve space even when the directory is clean, set
+`win_options = { signcolumn = "yes:2" }` in **Oil's** setup.
+
 ## Git Status Reference
 
 | Status | File Symbol | Color | Description |
 |--------|-------------|-------|-------------|
-| Added | `+` | Green | Staged new file |
-| Modified (staged) | `~` | Yellow | Changes staged in the index |
-| Modified (unstaged) | `~` | Gold | Changes only in the worktree |
-| Renamed | `->` | Purple | Renamed file |
+| Added | `+` | Green | Staged new file or intent-to-add (`git add -N`) |
+| Modified (staged) | `~` | Yellow | Staged content or file type change |
+| Modified (unstaged) | `~` | Gold | Worktree-only content or file type change |
+| Renamed | `->` | Purple | Rename destination |
 | Deleted | `D` | Red | Deleted file |
-| Copied | `C` | Purple | Copied file |
+| Copied | `C` | Purple | Copy destination |
 | Conflict | `!` | Orange | Merge conflict |
 | Untracked | `?` | Blue | New untracked file |
 | Ignored | `o` | Gray | Ignored file |
+
+Conflicts take precedence. If both the index and worktree have changes,
+the staged status wins. Renames and copies are recognized in either column
+when Git reports them. The ignored options control decorations, not which
+entries Oil lists.
 
 ### Directory Status Priority
 
@@ -169,16 +181,15 @@ Directories show the highest-priority status among their contents:
 
 ## Usage
 
-- `:lua require("oil-git").refresh()` - Manual refresh
-- `:checkhealth oil-git` - Check plugin health
+Open a local directory with `:Oil`. Status updates on entering Oil, after
+Oil file operations, on regaining focus, and when a terminal closes.
+Git integrations can also trigger updates through `FugitiveChanged`,
+`LazyGitClosed`, and `GitSignsUpdate` (unless disabled).
 
-Status auto-refreshes on buffer enter, file operations, focus changes, and terminal close (LazyGit, etc.).
-
-## Requirements
-
-- Neovim >= 0.8
-- [oil.nvim](https://github.com/stevearc/oil.nvim)
-- Git
+- `:lua require("oil-git").refresh()` in an Oil buffer requests fresh Git
+  data for that worktree, bypassing cached results. It is asynchronous;
+  it does not reload Oil's directory listing.
+- `:checkhealth oil-git` checks the plugin environment and configuration.
 
 ## Credits
 

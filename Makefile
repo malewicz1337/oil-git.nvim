@@ -1,29 +1,31 @@
-.PHONY: test test-file lint luacheck format check setup
+.PHONY: test test-file lint luacheck format check setup fl
 
 TESTS_DIR := tests/plenary
 MINIMAL_INIT := tests/minimal_init.lua
+LUA_DIRS := lua/ plugin/ ftplugin/ tests/
+TEST_CMD = nvim --headless --noplugin -u $(MINIMAL_INIT) \
+	-c "PlenaryBustedDirectory $(1) {minimal_init='$(MINIMAL_INIT)', sequential=true}" \
+	-c "1cquit"
 
 test:
-	@nvim --headless -u $(MINIMAL_INIT) \
-		-c "PlenaryBustedDirectory $(TESTS_DIR) {minimal_init='$(MINIMAL_INIT)', sequential=true}"
+	@test -n "$(wildcard $(TESTS_DIR)/*_spec.lua)" || { echo "No specs found"; exit 1; }
+	@$(call TEST_CMD,$(TESTS_DIR))
 
 test-file:
-	@nvim --headless -u $(MINIMAL_INIT) \
-		-c "PlenaryBustedFile $(FILE)"
+	@test -f "$(FILE)" && test -n "$(filter %_spec.lua,$(FILE))" || \
+		{ echo "Usage: make test-file FILE=tests/plenary/path_spec.lua"; exit 1; }
+	@$(call TEST_CMD,$(FILE))
 
 lint:
-	@stylua --check lua/ tests/
-	@echo "StyLua check passed"
+	@stylua --check $(LUA_DIRS)
 
 luacheck:
-	@luacheck lua/ tests/
-	@echo "Luacheck passed"
+	@luacheck $(LUA_DIRS)
 
 format:
-	@stylua lua/ tests/
-	@echo "Formatted lua/ and tests/"
+	@stylua $(LUA_DIRS)
 
-check: format luacheck test
+check: lint luacheck test
 	@echo "All checks passed"
 
 setup:

@@ -1,5 +1,6 @@
 describe("trie", function()
 	local trie
+	local path
 
 	before_each(function()
 		package.loaded["oil-git.trie"] = nil
@@ -7,6 +8,7 @@ describe("trie", function()
 		package.loaded["oil-git.status_mapper"] = nil
 		package.loaded["oil-git.constants"] = nil
 		trie = require("oil-git.trie")
+		path = require("oil-git.path")
 	end)
 
 	describe("create_node", function()
@@ -17,8 +19,8 @@ describe("trie", function()
 			assert.same({}, node.children)
 			assert.is_nil(node.status)
 			assert.equals(0, node.priority)
-			assert.is_false(node.is_dir_ignored)
-			assert.is_false(node.is_dir_untracked)
+			assert.is_nil(node.marker)
+			assert.is_nil(node.subtree_status)
 		end)
 
 		it("should create independent nodes", function()
@@ -129,46 +131,31 @@ describe("trie", function()
 			assert.equals("M ", root.children["file.lua"].status)
 		end)
 
-		it(
-			"should mark directory as ignored when is_directory flag is true",
-			function()
+		it("only inherits explicit directory markers", function()
+			for _, code in ipairs({ "!!", "??" }) do
 				local root = trie.create_node()
-				local git_root = "/repo"
-				trie.insert(root, "/repo/node_modules", "!!", git_root, true)
-
-				assert.is_true(root.children["node_modules"].is_dir_ignored)
+				trie.insert(root, "/repo/dir", code, "/repo", true)
+				trie.insert(root, "/repo/file", code, "/repo", false)
+				assert.equals(code, trie.lookup(root, "/repo/dir/a", "/repo"))
+				assert.is_nil(trie.lookup(root, "/repo/file/a", "/repo"))
 			end
-		)
-
-		it("should not mark file as dir_ignored even with !! status", function()
-			local root = trie.create_node()
-			local git_root = "/repo"
-			trie.insert(root, "/repo/.DS_Store", "!!", git_root, false)
-
-			assert.is_false(root.children[".DS_Store"].is_dir_ignored)
 		end)
 
-		it(
-			"should mark directory as untracked when is_directory flag is true",
-			function()
+		it("resolves rename/copy ties in either insertion order", function()
+			for _, order in ipairs({ { "R ", "C " }, { "C ", "R " } }) do
 				local root = trie.create_node()
-				local git_root = "/repo"
-				trie.insert(root, "/repo/new_dir", "??", git_root, true)
+				trie.insert_relative(root, "dir/a", order[1])
+				trie.insert_relative(root, "dir/b", order[2])
+				assert.equals("R ", trie.lookup(root, "/repo/dir", "/repo"))
 
-				assert.is_true(root.children["new_dir"].is_dir_untracked)
+				for _, code in ipairs(order) do
+					trie.insert_relative(root, "same", code)
+					trie.insert_relative(root, "wt/a", code:reverse())
+				end
+				assert.equals("R ", trie.lookup(root, "/repo/same", "/repo"))
+				assert.equals(" R", trie.lookup(root, "/repo/wt", "/repo"))
 			end
-		)
-
-		it(
-			"should not mark file as dir_untracked even with ?? status",
-			function()
-				local root = trie.create_node()
-				local git_root = "/repo"
-				trie.insert(root, "/repo/new_file.lua", "??", git_root, false)
-
-				assert.is_false(root.children["new_file.lua"].is_dir_untracked)
-			end
-		)
+		end)
 	end)
 
 	describe("lookup", function()
@@ -248,14 +235,41 @@ describe("trie", function()
 			assert.equals("M ", result)
 		end)
 
-		it("should handle trailing backslash in lookup path", function()
+		it("treats POSIX backslashes as part of the filename", function()
+			path.is_windows, path.sep = false, "/"
 			local root = trie.create_node()
-			local git_root = "/repo"
-			trie.insert(root, "/repo/src/file.lua", "M ", git_root)
-
-			local result = trie.lookup(root, "/repo/src\\", git_root)
-			assert.equals("M ", result)
+			trie.insert(root, "/repo/src/file.lua", "M ", "/repo")
+			trie.insert(root, "/repo/src\\file.lua", "A ", "/repo")
+			assert.is_nil(trie.lookup(root, "/repo/src\\", "/repo"))
+			local lookup = trie.directory(root, "/repo", "/repo")
+			assert.equals("A ", lookup("src\\file.lua", false))
+			assert.equals("M ", lookup("src", true))
 		end)
+
+		it("folds Windows paths and preserves root-level names", function()
+			path.is_windows, path.sep = true, "\\"
+			for _, dir in ipairs({ "C:/", "//Server/Share/" }) do
+				local root = trie.create_node()
+				trie.insert(root, dir .. "Src\\File", "M ", dir)
+				local lookup = trie.directory(root, dir .. "src", dir:lower())
+				assert.equals("M ", lookup("file", false))
+				assert.equals("M ", trie.lookup(root, dir .. "SRC\\", dir))
+			end
+		end)
+
+		it(
+			"preserves exact Windows spellings when folded names collide",
+			function()
+				path.is_windows, path.sep = true, "\\"
+				local root = trie.create_node()
+				trie.insert_relative(root, "Foo", " M")
+				trie.insert_relative(root, "foo", "??")
+				local lookup = trie.directory(root, "C:/repo", "C:/repo")
+				assert.equals(" M", lookup("Foo", false))
+				assert.equals("??", lookup("foo", false))
+				assert.is_nil(lookup("FOO", false))
+			end
+		)
 
 		it("should return nil for partial path match", function()
 			local root = trie.create_node()
@@ -514,66 +528,90 @@ describe("trie", function()
 		)
 	end)
 
+	describe("directory", function()
+		it("selects specific records before filtering ignored", function()
+			for _, order in ipairs({ { 1, 2, 3, 4 }, { 4, 3, 2, 1 } }) do
+				local records = {
+					{ "new", "??", true },
+					{ "new/cache", "!!", true },
+					{ "new/cache/tracked", " T" },
+					{ "new/cache/nested", "??", true },
+				}
+				local root = trie.create_node()
+				for _, i in ipairs(order) do
+					trie.insert_relative(root, unpack(records[i]))
+				end
+				local new, marker = trie.directory(root, "/new", "/")
+				assert.equals("??", marker)
+				assert.equals(" T", new("cache", true, true))
+				assert.equals("??", new("other", false))
+				local cache, inherited = trie.directory(root, "/new/cache", "/")
+				assert.equals("!!", inherited)
+				assert.equals(" T", cache("tracked", false, true))
+				assert.equals("??", cache("nested", true, true))
+				assert.equals("!!", cache("other", false))
+				assert.is_nil(cache("other", false, true))
+				local deep = trie.directory(root, "/new/cache/nested/more", "/")
+				assert.equals("??", deep("file", false, true))
+			end
+		end)
+
+		it(
+			"keeps mixed directories untracked inside a collapsed tree",
+			function()
+				local root = trie.create_node()
+				trie.insert_relative(root, "new/sub/log", "!!")
+				trie.insert_relative(root, "new", "??", true)
+				local lookup = trie.directory(root, "/new", "/")
+				assert.equals("??", lookup("sub", true))
+				assert.equals("??", lookup("sub", true, true))
+				assert.equals("??", trie.lookup(root, "/new/sub", "/"))
+				assert.equals("!!", trie.lookup(root, "/new/sub/log", "/"))
+			end
+		)
+
+		it("does not fall back to ?? when a specific !! is hidden", function()
+			local root = trie.create_node()
+			trie.insert_relative(root, "new", "??", true)
+			trie.insert_relative(root, "new/cache", "!!", true)
+			trie.insert_relative(root, "new/log", "!!", false)
+			local lookup = trie.directory(root, "/new/", "/")
+			assert.equals("!!", lookup("cache", true))
+			assert.is_nil(lookup("cache", true, true))
+			assert.is_nil(lookup("log", false, true))
+			assert.is_nil(trie.lookup(root, "/new/cache/more", "/", true))
+			assert.equals("!!", trie.lookup(root, "/new/cache/more", "/"))
+		end)
+
+		it("never assigns deleted descendants to a replacement file", function()
+			local root = trie.create_node()
+			trie.insert_relative(root, "old/removed", "D ")
+			local lookup = trie.directory(root, "/repo", "/repo")
+			assert.equals("D ", lookup("old", true))
+			assert.is_nil(lookup("old", false))
+			assert.is_nil(lookup("sibling", false))
+			assert.is_nil(lookup("sibling", true))
+			assert.is_nil(trie.directory(root, "/repo/clean", "/repo"))
+			trie.insert_relative(root, "old", "??")
+			assert.equals("??", lookup("old", false))
+			assert.equals("D ", lookup("old", true))
+		end)
+	end)
+
 	describe("path validation edge cases", function()
-		it("should handle filepath shorter than git_root", function()
+		it("rejects missing, root, parent, and sibling paths", function()
 			local root = trie.create_node()
-			assert.has_no.errors(function()
-				trie.insert(root, "/repo", "M ", "/repo/longer/path")
-			end)
-			assert.same({}, root.children)
-		end)
-
-		it("should handle filepath not starting with git_root", function()
-			local root = trie.create_node()
-			assert.has_no.errors(function()
-				trie.insert(root, "/other/path/file.lua", "M ", "/repo")
-			end)
-			assert.same({}, root.children)
-		end)
-
-		it("should handle nil filepath in insert", function()
-			local root = trie.create_node()
-			assert.has_no.errors(function()
-				trie.insert(root, nil, "M ", "/repo")
-			end)
-			assert.same({}, root.children)
-		end)
-
-		it("should handle nil git_root in insert", function()
-			local root = trie.create_node()
-			assert.has_no.errors(function()
-				trie.insert(root, "/repo/file.lua", "M ", nil)
-			end)
-			assert.same({}, root.children)
-		end)
-
-		it(
-			"should return nil for filepath not in git_root on lookup",
-			function()
-				local root = trie.create_node()
-				trie.insert(root, "/repo/file.lua", "M ", "/repo")
-				local result = trie.lookup(root, "/other/path", "/repo")
-				assert.is_nil(result)
+			trie.insert(root, nil, "M ", "/repo")
+			trie.insert(root, "/repo/file.lua", "M ", nil)
+			for _, p in ipairs({ "/re", "/repo", "/repo2/a", "/other/file" }) do
+				trie.insert(root, p, "M ", "/repo")
+				assert.is_nil(trie.lookup(root, p, "/repo"))
 			end
-		)
-
-		it("should handle filepath equal to git_root", function()
-			local root = trie.create_node()
-			assert.has_no.errors(function()
-				trie.insert(root, "/repo", "M ", "/repo")
-			end)
 			assert.same({}, root.children)
+			trie.insert(root, "/repo/a", "M ", "/repo")
+			assert.is_nil(trie.lookup(root, "/repo2/a", "/repo"))
+			assert.is_nil(trie.directory(root, "/repo2", "/repo"))
 		end)
-
-		it(
-			"should handle lookup with filepath shorter than git_root",
-			function()
-				local root = trie.create_node()
-				trie.insert(root, "/repo/file.lua", "M ", "/repo")
-				local result = trie.lookup(root, "/re", "/repo")
-				assert.is_nil(result)
-			end
-		)
 	end)
 
 	describe("trailing slash normalization", function()

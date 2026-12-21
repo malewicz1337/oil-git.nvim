@@ -87,6 +87,40 @@ describe("config", function()
 			end
 		)
 
+		it("preserves staged overrides and legacy links", function()
+			local legacy = { link = "DiffChange" }
+			config.setup({
+				highlights = {
+					OilGitModified = legacy,
+					OilGitModifiedStaged = { fg = "#112233" },
+				},
+			})
+			local groups = config.get_raw().highlights
+			assert.same(legacy, groups.OilGitModified)
+			assert.same(legacy, groups.OilGitModifiedUnstaged)
+			assert.same({ fg = "#112233" }, groups.OilGitModifiedStaged)
+			groups.OilGitModified.link = "Other"
+			assert.equals("DiffChange", groups.OilGitModifiedUnstaged.link)
+			assert.equals("DiffChange", legacy.link)
+		end)
+
+		it("isolates raw configuration from options and defaults", function()
+			local group = { fg = "#123456" }
+			config.setup({ highlights = { Custom = group } })
+			local raw = config.get_raw()
+			group.fg = "#abcdef"
+			assert.equals("#123456", raw.highlights.Custom.fg)
+			raw.highlights.Custom.bold = true
+			assert.is_nil(group.bold)
+
+			raw.symbols.file.added = "X"
+			raw.highlights.OilGitAdded.bold = true
+			config.setup()
+			assert.equals("+", config.get().symbols.file.added)
+			assert.is_nil(config.get().highlights.OilGitAdded.bold)
+			assert.is_nil(config.get().highlights.Custom)
+		end)
+
 		it("should handle debug option", function()
 			config.setup({ debug = "verbose" })
 			local cfg = config.get()
@@ -120,12 +154,69 @@ describe("config", function()
 			end, "Attempt to modify read-only config")
 		end)
 
-		it("should return consistent values and handle nil keys", function()
-			config.setup({ debounce_ms = 123 })
-			local cfg1 = config.get()
-			local cfg2 = config.get()
-			assert.equals(cfg1.debounce_ms, cfg2.debounce_ms)
-			assert.is_nil(cfg1.nonexistent_key)
+		it("keeps one readonly view per configuration revision", function()
+			local empty = config.get()
+			config.ensure()
+			local original = config.get()
+			local file = original.symbols.file
+			assert.is_nil(empty.symbols)
+			assert.is_nil(original.nonexistent_key)
+			config.ensure()
+			assert.equals(original, config.get())
+			assert.equals(file, config.get().symbols.file)
+			assert.has_error(function()
+				file.new = "X"
+			end, "Attempt to modify read-only config")
+
+			config.setup({ symbols = { file = { added = "A" } } })
+			local current = config.get()
+			assert.is_false(original == current)
+			assert.is_false(file == current.symbols.file)
+			assert.equals("A", current.symbols.file.added)
+			assert.equals("+", file.added)
+			assert.equals(file, original.symbols.file)
+			assert.equals(current.symbols.file, config.get().symbols.file)
+		end)
+	end)
+
+	describe("debug output", function()
+		local notify = vim.notify
+
+		after_each(function()
+			vim.notify = notify
+			package.loaded["oil-git.util"] = nil
+		end)
+
+		it("applies the active log level across setup calls", function()
+			package.loaded["oil-git.util"] = nil
+			local log = require("oil-git.util").debug_log
+			local messages = {}
+			vim.notify = function(message, ...)
+				if message:find("[oil-git]", 1, true) == 1 then
+					table.insert(messages, message)
+				else
+					notify(message, ...)
+				end
+			end
+
+			log("minimal", "before setup")
+			config.setup({ debug = "minimal" })
+			log("verbose", "hidden")
+			log("minimal", "message %d", 1)
+			config.setup({ debug = "verbose" })
+			log("verbose", "message %d", 2)
+			config.setup()
+			log("minimal", "disabled")
+
+			local done = false
+			vim.schedule(function()
+				done = true
+			end)
+			assert.is_true(vim.wait(1000, function()
+				return done
+			end))
+			local expected = { "[oil-git] message 1", "[oil-git] message 2" }
+			assert.same(expected, messages)
 		end)
 	end)
 

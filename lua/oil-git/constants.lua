@@ -1,7 +1,8 @@
 local M = {}
 
 M.NAMESPACES = {
-	PREFIX = "oil_git_status_",
+	STATUS = "oil_git_status",
+	BRANCH = "oil_git_branch",
 }
 
 M.DEFAULTS = {
@@ -30,6 +31,7 @@ M.GIT_STATUS = {
 M.ENTRY_TYPES = {
 	FILE = "file",
 	DIRECTORY = "directory",
+	LINK = "link",
 }
 
 M.SYMBOL_POSITIONS = {

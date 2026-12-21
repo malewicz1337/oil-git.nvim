@@ -1,1491 +1,580 @@
+local helpers = require("tests.helpers")
+local uv = vim.uv or vim.loop
+local spawn, stat, now, hrtime = uv.spawn, uv.fs_stat, uv.now, uv.hrtime
+
+local function wait_for(condition)
+	assert.is_true(helpers.wait_for(condition), "Git callback timed out")
+end
+
+local function await(method, ...)
+	local result
+	local args = { ... }
+	args[#args + 1] = function(...)
+		result = { ... }
+	end
+	method(unpack(args))
+	wait_for(function()
+		return result ~= nil
+	end)
+	return unpack(result, 1, 4)
+end
+
+local function watch_git()
+	local calls = { status = {}, branch = {}, ignore = {}, probes = 0 }
+	local commands = {
+		status = calls.status,
+		["symbolic-ref"] = calls.branch,
+		["ls-files"] = calls.ignore,
+	}
+	uv.spawn = function(command, opts, callback)
+		if command == "git" then
+			local args = opts.args
+			local list = commands[args[1]] or commands[args[2]]
+			if list then
+				list[#list + 1] = args
+			end
+		end
+		return spawn(command, opts, callback)
+	end
+	uv.fs_stat = function(name, callback)
+		if name:sub(-4) == ".git" then
+			calls.probes = calls.probes + 1
+		end
+		return stat(name, callback)
+	end
+	return calls
+end
+
 describe("git", function()
-	local git
-	local config
-	local helpers = require("tests.helpers")
+	local git, config, path, trie, process, run, dirs
 
 	before_each(function()
 		helpers.reset_oil_git_modules()
 		config = require("oil-git.config")
 		config.setup({ debug = false })
 		git = require("oil-git.git")
+		path = require("oil-git.path")
+		trie = require("oil-git.trie")
+		process = require("oil-git.process")
+		run = process.run
+		dirs = {}
+	end)
+
+	after_each(function()
+		uv.spawn, uv.fs_stat, uv.now, uv.hrtime = spawn, stat, now, hrtime
+		process.run = run
+		for _, dir in ipairs(dirs) do
+			helpers.cleanup(dir)
+		end
+	end)
+
+	local function repository()
+		local dir = helpers.create_temp_git_repo()
+		dirs[#dirs + 1] = dir
+		return dir
+	end
+
+	local function directory()
+		local dir = vim.fn.tempname()
+		vim.fn.mkdir(dir, "p")
+		dirs[#dirs + 1] = dir
+		return dir
+	end
+
+	local function status(dir)
+		local files, tree, root, err = await(git.get_status_async, dir)
+		assert.is_nil(err)
+		assert.is_table(files)
+		assert.is_table(tree)
+		assert.is_string(root)
+		return files, tree, root
+	end
+
+	local function hold_queries()
+		local jobs = {}
+		process.run = function(_, _, callback)
+			jobs[#jobs + 1] = callback
+		end
+		return function(index)
+			wait_for(function()
+				return #jobs >= index
+			end)
+			assert.equals(index, #jobs)
+			return jobs[index]
+		end
+	end
+
+	it("finds the closest .git file or directory in both APIs", function()
+		local repo = repository()
+		helpers.create_and_commit_file(repo, "file", "initial")
+		local linked = directory()
+		helpers.git(repo, "worktree", "add", "--detach", linked, "HEAD")
+		local nested = path.join(linked, "nested")
+		helpers.git(linked, "init", nested)
+		helpers.create_directory(nested, "src/deep")
+		local sub = path.join(nested, "src", "deep")
+		for _, case in ipairs({
+			{ repo, repo, "finddir" },
+			{ linked, linked, "findfile" },
+			{ sub .. path.sep, nested, "finddir" },
+		}) do
+			local root, method, err = git.get_root(case[1])
+			assert.is_nil(err)
+			assert.equals(case[2], root)
+			assert.equals(case[3], method)
+			assert.equals(root, await(git.get_root_async, case[1]))
+			local _, _, reported = status(case[1])
+			assert.equals(root, reported)
+		end
+	end)
+
+	it("shares negative roots and invalidates them on file writes", function()
+		local dir = directory()
+		local root, method, err = git.get_root(dir)
+		assert.is_nil(root)
+		assert.is_nil(method)
+		assert.is_nil(err)
+		local calls = watch_git()
+		local files, tree, found, failure = await(git.get_status_async, dir)
+		assert.same({}, files)
+		assert.is_nil(tree)
+		assert.is_nil(found)
+		assert.is_nil(failure)
+		local probes = calls.probes
+		local branch, branch_root, branch_err = await(git.get_branch_async, dir)
+		assert.is_nil(branch)
+		assert.is_nil(branch_root)
+		assert.is_nil(branch_err)
+		assert.is_nil(await(git.get_root_async, dir))
+		assert.equals(probes, calls.probes)
+		assert.equals(0, #calls.status + #calls.branch)
+		helpers.git(dir, "init")
+		helpers.create_file(dir, "new", "changed")
+		local name = path.join(dir, "new")
+		git.invalidate_cache(name)
+		assert.equals("??", status(dir)[name])
+	end)
+
+	it("does not cache root probe failures as non-repositories", function()
+		local repo = repository()
+		uv.fs_stat = function(_, callback)
+			callback("EACCES: permission denied")
+			return true
+		end
+		local files, _, _, err = await(git.get_status_async, repo)
+		assert.is_nil(files)
+		assert.matches("EACCES", err)
+		uv.fs_stat = stat
+		assert.same({}, status(repo))
+	end)
+
+	it("rejects a missing directory even under a valid repository", function()
+		local missing = path.join(repository(), "deleted")
+		local files, _, root, err = await(git.get_status_async, missing)
+		assert.is_nil(files)
+		assert.is_nil(root)
+		assert.matches("ENOENT", err)
+	end)
+
+	it("refreshes branch and falls back to the detached HEAD hash", function()
+		local repo = repository()
+		helpers.create_and_commit_file(repo, "file.lua", "content")
+		local expected = helpers.git(repo, "symbolic-ref", "--short", "HEAD")
+		local branch, root, err = await(git.get_branch_async, repo)
+		assert.equals(vim.trim(expected), branch)
+		assert.equals(repo, root)
+		assert.is_nil(err)
+		helpers.git(repo, "checkout", "-b", "feature")
+		git.invalidate_cache(repo)
+		assert.equals("feature", await(git.get_branch_async, repo))
+		helpers.git(repo, "checkout", "--detach", "HEAD")
 		git.invalidate_cache()
+		local hash = helpers.git(repo, "rev-parse", "--short", "HEAD")
+		assert.equals(vim.trim(hash), await(git.get_branch_async, repo))
 	end)
 
-	describe("get_root", function()
-		it("should return nil for non-git directory", function()
-			local tmp_dir = vim.fn.tempname()
-			vim.fn.mkdir(tmp_dir, "p")
-
-			local result = git.get_root(tmp_dir)
-			assert.is_nil(result)
-
-			helpers.cleanup(tmp_dir)
-		end)
-
-		it("should find git root for git repository", function()
-			local repo_dir = helpers.create_temp_git_repo()
-
-			local result = git.get_root(repo_dir)
-			assert.is_not_nil(result)
-			assert.is_string(result)
-
-			local normalized_repo = repo_dir:gsub("[/\\]$", "")
-			local normalized_result = result:gsub("[/\\]$", "")
-			assert.equals(normalized_repo, normalized_result)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should find git root from subdirectory", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			local sub_dir = repo_dir .. "/src/components"
-			vim.fn.mkdir(sub_dir, "p")
-
-			local result = git.get_root(sub_dir)
-			assert.is_not_nil(result)
-
-			local normalized_repo = repo_dir:gsub("[/\\]$", "")
-			local normalized_result = result:gsub("[/\\]$", "")
-			assert.equals(normalized_repo, normalized_result)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should return detection method", function()
-			local repo_dir = helpers.create_temp_git_repo()
-
-			local result, method = git.get_root(repo_dir)
-			assert.is_not_nil(result)
-			assert.is_not_nil(method)
-			assert.is_true(method == "finddir" or method == "git")
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should return nil method for non-git directory", function()
-			local tmp_dir = vim.fn.tempname()
-			vim.fn.mkdir(tmp_dir, "p")
-
-			local result, method = git.get_root(tmp_dir)
-			assert.is_nil(result)
-			assert.is_nil(method)
-
-			helpers.cleanup(tmp_dir)
-		end)
+	it("distinguishes a failed Git command from a clean snapshot", function()
+		local repo = directory()
+		helpers.create_file(repo, ".git", "invalid gitfile")
+		local files, tree, root, err = await(git.get_status_async, repo)
+		assert.is_nil(files)
+		assert.is_nil(tree)
+		assert.equals(repo, root)
+		assert.matches("exit code", err)
+		local branch, _, failure = await(git.get_branch_async, repo)
+		assert.is_nil(branch)
+		assert.matches("symbolic%-ref", failure)
+		helpers.delete_file(repo, ".git")
+		helpers.git(repo, "init")
+		assert.same({}, status(repo))
 	end)
 
-	describe("get_root_async", function()
-		it("should find git root asynchronously", function()
-			local repo_dir = helpers.create_temp_git_repo()
-
-			local done = false
-			local result_root
-
-			git.get_root_async(repo_dir, function(root)
-				result_root = root
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.is_not_nil(result_root)
-			local normalized_repo = repo_dir:gsub("[/\\]$", "")
-			local normalized_result = result_root:gsub("[/\\]$", "")
-			assert.equals(normalized_repo, normalized_result)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should return nil for non-git directory", function()
-			local tmp_dir = vim.fn.tempname()
-			vim.fn.mkdir(tmp_dir, "p")
-
-			local done = false
-			local result_root
-
-			git.get_root_async(tmp_dir, function(root)
-				result_root = root
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.is_nil(result_root)
-
-			helpers.cleanup(tmp_dir)
-		end)
-
-		it("should find git root from subdirectory", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			local sub_dir = repo_dir .. "/src/components"
-			vim.fn.mkdir(sub_dir, "p")
-
-			local done = false
-			local result_root
-
-			git.get_root_async(sub_dir, function(root)
-				result_root = root
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.is_not_nil(result_root)
-			local normalized_repo = repo_dir:gsub("[/\\]$", "")
-			local normalized_result = result_root:gsub("[/\\]$", "")
-			assert.equals(normalized_repo, normalized_result)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should handle rapid consecutive calls", function()
-			local repo_dir = helpers.create_temp_git_repo()
-
-			local call_count = 0
-			local results = {}
-
-			for _ = 1, 3 do
-				git.get_root_async(repo_dir, function(root)
-					call_count = call_count + 1
-					table.insert(results, root)
-				end)
-			end
-
-			helpers.wait_for(function()
-				return call_count >= 3
-			end)
-
-			assert.equals(3, call_count)
-			for _, root in ipairs(results) do
-				assert.is_not_nil(root)
-			end
-
-			helpers.cleanup(repo_dir)
-		end)
-	end)
-
-	describe("get_branch_async", function()
-		it("should return current branch name", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_and_commit_file(repo_dir, "file.lua", "content")
-
-			local expected = vim.fn
-				.system({
-					"git",
-					"-C",
-					repo_dir,
-					"branch",
-					"--show-current",
-				})
-				:gsub("[\r\n]+$", "")
-
-			local done = false
-			local result_branch, result_root
-
-			git.get_branch_async(repo_dir, function(branch, root)
-				result_branch = branch
-				result_root = root
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.equals(expected, result_branch)
-			assert.equals(repo_dir, result_root)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should return nil for non-git directory", function()
-			local tmp_dir = vim.fn.tempname()
-			vim.fn.mkdir(tmp_dir, "p")
-
-			local done = false
-			local result_branch, result_root
-
-			git.get_branch_async(tmp_dir, function(branch, root)
-				result_branch = branch
-				result_root = root
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.is_nil(result_branch)
-			assert.is_nil(result_root)
-
-			helpers.cleanup(tmp_dir)
-		end)
-
-		it("should return short hash for detached HEAD", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_and_commit_file(repo_dir, "file.lua", "content")
-
-			local expected = vim.fn
-				.system({
-					"git",
-					"-C",
-					repo_dir,
-					"rev-parse",
-					"--short",
-					"HEAD",
-				})
-				:gsub("[\r\n]+$", "")
-			vim.fn.system({
-				"git",
-				"-C",
-				repo_dir,
-				"checkout",
-				"--detach",
-				"HEAD",
-			})
-
-			local done = false
-			local result_branch
-
-			git.get_branch_async(repo_dir, function(branch)
-				result_branch = branch
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.equals(expected, result_branch)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should refresh branch after cache invalidation", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_and_commit_file(repo_dir, "file.lua", "content")
-
-			local done = false
-			git.get_branch_async(repo_dir, function()
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			vim.fn.system({ "git", "-C", repo_dir, "checkout", "-b", "feature" })
+	it(
+		"tracks untracked, staged, clean, modified and deleted states",
+		function()
+			local repo = repository()
+			local name = "directory with spaces/file with spaces.lua"
+			local absolute = path.join(repo, name)
+			helpers.create_file(repo, name, "original")
+			local directory_name = path.join(repo, "directory with spaces")
+			assert.equals("??", status(repo)[directory_name])
+			helpers.stage_file(repo, name)
+			git.invalidate_cache(absolute)
+			assert.equals("A ", status(repo)[absolute])
+			helpers.commit(repo, "initial")
 			git.invalidate_cache()
-			done = false
+			assert.same({}, status(repo))
+			helpers.create_file(repo, name, "changed")
+			helpers.create_file(repo, "directory with spaces/new.lua", "new")
+			helpers.create_file(repo, "staged.lua", "another")
+			helpers.stage_file(repo, "staged.lua")
+			git.invalidate_cache(repo)
+			local files = status(repo)
+			assert.equals(" M", files[absolute])
+			assert.equals("??", files[path.join(directory_name, "new.lua")])
+			assert.equals("A ", files[path.join(repo, "staged.lua")])
+			helpers.delete_file(repo, name)
+			git.invalidate_cache(absolute)
+			assert.equals(" D", status(repo)[absolute])
+		end
+	)
 
-			local result_branch
-			git.get_branch_async(repo_dir, function(branch)
-				result_branch = branch
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.equals("feature", result_branch)
-
-			helpers.cleanup(repo_dir)
-		end)
+	it("consumes staged and worktree rename sources as bare paths", function()
+		local repo = repository()
+		helpers.create_and_commit_file(repo, "A  fake", "rename me")
+		helpers.create_and_commit_file(repo, " M phantom", "another file")
+		helpers.rename_file(repo, "A  fake", "staged")
+		helpers.delete_file(repo, " M phantom")
+		helpers.create_file(repo, "worktree", "another file")
+		helpers.git(repo, "add", "-N", "worktree")
+		helpers.create_file(repo, "z", "untracked")
+		assert.same({
+			[path.join(repo, "staged")] = "R ",
+			[path.join(repo, "worktree")] = " R",
+			[path.join(repo, "z")] = "??",
+		}, status(repo))
 	end)
 
-	describe("get_status_async", function()
-		it("should only request ignored entries when configured", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			local uv = vim.uv or vim.loop
+	it("detects a real staged copy from a modified source", function()
+		local repo = repository()
+		helpers.git(repo, "config", "status.renames", "copies")
+		helpers.create_and_commit_file(repo, "source", "original")
+		helpers.create_file(repo, "copy", "original")
+		helpers.create_file(repo, "source", "replacement")
+		helpers.git(repo, "add", "source", "copy")
+		-- status.renames=copies was introduced in Git 2.18.
+		local copies = process.at_least(helpers.git(repo, "--version"), 2, 18)
+		assert.same({
+			[path.join(repo, "copy")] = copies and "C " or "A ",
+			[path.join(repo, "source")] = "M ",
+		}, status(repo))
+	end)
 
-			local function capture_args(opts)
-				config.setup(opts)
-				git.invalidate_cache()
+	it("requires an actual unmerged UU status on the initial branch", function()
+		local repo = repository()
+		helpers.create_and_commit_file(repo, "file", "base")
+		local base =
+			vim.trim(helpers.git(repo, "symbolic-ref", "--short", "HEAD"))
+		helpers.git(repo, "checkout", "-b", "feature")
+		helpers.create_and_commit_file(repo, "file", "feature")
+		helpers.git(repo, "checkout", base)
+		helpers.create_and_commit_file(repo, "file", "different")
+		local merged = pcall(helpers.git, repo, "merge", "feature")
+		assert.is_false(merged)
+		assert.equals("UU", status(repo)[path.join(repo, "file")])
+	end)
 
-				local original_spawn = uv.spawn
-				local args
-				local done = false
-				uv.spawn = function(command, spawn_opts, callback)
-					if command == "git" and spawn_opts.args[1] == "status" then
-						args = vim.deepcopy(spawn_opts.args)
-					end
-					return original_spawn(command, spawn_opts, callback)
+	it(
+		"parses mixed binary-safe records without publishing partial data",
+		function()
+			local repo = repository()
+			local output = "?? partial\0 R new\0"
+			process.run = function(_, args, finish)
+				if args[1] == "--version" then
+					return finish("git version 2.16.3")
 				end
-
-				local ok, err = pcall(function()
-					git.get_status_async(repo_dir, function()
-						done = true
-					end)
-				end)
-				uv.spawn = original_spawn
-
-				assert.is_true(ok, err)
-				assert.is_true(helpers.wait_for(function()
-					return done
-				end))
-				return args
+				finish(output)
 			end
+			local files, _, _, err = await(git.get_status_async, repo)
+			assert.is_nil(files)
+			assert.matches("source", err)
+			output = " C copied\0?? fake\0C  staged\0 M ignored\0"
+				.. "??  leading \0 M tab\tline\nname\0!! dir/\0"
+				.. "?? literal\\\0?? tail\0"
+			assert.same({
+				[path.join(repo, "copied")] = " C",
+				[path.join(repo, "staged")] = "C ",
+				[path.join(repo, " leading ")] = "??",
+				[path.join(repo, "tab\tline\nname")] = " M",
+				[path.join(repo, "dir")] = "!!",
+				[path.join(repo, "literal\\")] = "??",
+				[path.join(repo, "tail")] = "??",
+			}, status(repo))
+		end
+	)
 
-			assert.same(
-				{ "status", "--porcelain=v1", "-z" },
-				capture_args({ debug = false })
-			)
-			assert.same(
-				{ "status", "--porcelain=v1", "-z", "--ignored" },
-				capture_args({ debug = false, show_ignored_files = true })
-			)
-			assert.same(
-				{ "status", "--porcelain=v1", "-z", "--ignored" },
-				capture_args({ debug = false, show_ignored_directories = true })
-			)
+	it("drains more than one pipe buffer of real status output", function()
+		local repo = repository()
+		local expected = {}
+		for i = 1, 750 do
+			local name = ("%04d-%s"):format(i, string.rep("x", 100))
+			helpers.create_file(repo, name)
+			expected[path.join(repo, name)] = "??"
+		end
+		assert.same(expected, status(repo))
+	end)
 
-			helpers.cleanup(repo_dir)
-		end)
-
-		it(
-			"should call callback with empty result for non-git directory",
-			function()
-				local tmp_dir = vim.fn.tempname()
-				vim.fn.mkdir(tmp_dir, "p")
-
-				local done = false
-				local result_status, result_trie, result_root
-
-				git.get_status_async(
-					tmp_dir,
-					function(status, status_trie, root)
-						result_status = status
-						result_trie = status_trie
-						result_root = root
-						done = true
-					end
-				)
-
-				helpers.wait_for(function()
-					return done
-				end)
-
-				assert.same({}, result_status)
-				assert.is_nil(result_trie)
-				assert.is_nil(result_root)
-
-				helpers.cleanup(tmp_dir)
-			end
+	it("keeps ignored and ordinary snapshots separate", function()
+		local repo = repository()
+		helpers.create_gitignore(repo, { "*.log", "!keep.log", "new/cache/" })
+		helpers.create_file(repo, "new/a/b/c/d/file", "deep")
+		helpers.create_file(repo, "new/cache/data", "ignored")
+		helpers.create_file(repo, "debug.log", "ignored")
+		helpers.create_file(repo, "keep.log", "not ignored")
+		local calls = watch_git()
+		local files, tree, root = status(repo)
+		assert.equals("??", files[path.join(repo, "new")])
+		assert.is_nil(files[path.join(repo, "debug.log")])
+		local deep = path.join(root, "new/a/b/c/d")
+		assert.equals("??", trie.lookup(tree, deep, root))
+		local lookup = trie.directory(tree, deep, root)
+		assert.equals("??", lookup("file", false))
+		config.setup({ show_ignored_files = true })
+		local ignored, ignored_tree = status(repo)
+		assert.equals("!!", ignored[path.join(repo, "debug.log")])
+		assert.equals("??", ignored[path.join(repo, "keep.log")])
+		local cache = path.join(root, "new/cache")
+		assert.equals("!!", trie.lookup(ignored_tree, cache, root))
+		lookup = trie.directory(ignored_tree, cache, root)
+		assert.equals("!!", lookup("data", false))
+		config.setup({ show_ignored_directories = true })
+		assert.is_true(ignored == status(repo))
+		config.setup({})
+		assert.is_true(files == status(repo))
+		assert.same(
+			{ "--no-optional-locks", "status", "--porcelain=v1", "-z" },
+			calls.status[1]
 		)
-
-		it("should return empty status for clean repository", function()
-			local repo_dir = helpers.create_temp_git_repo()
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status, _status_trie, _root)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.same({}, result_status)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should detect untracked files", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_file(repo_dir, "untracked.lua", "-- untracked file")
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status, _status_trie, _root)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local file_path = repo_dir .. "/untracked.lua"
-			assert.is_not_nil(result_status[file_path])
-			assert.equals("??", result_status[file_path])
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should detect paths containing spaces", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_and_commit_file(
-				repo_dir,
-				"directory with spaces/file with spaces.lua",
-				"-- original content"
-			)
-			helpers.create_file(
-				repo_dir,
-				"directory with spaces/file with spaces.lua",
-				"-- modified content"
-			)
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local file_path = repo_dir
-				.. "/directory with spaces/file with spaces.lua"
-			assert.equals(" M", result_status[file_path])
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should detect staged files", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_file(repo_dir, "staged.lua", "-- staged file")
-			helpers.stage_file(repo_dir, "staged.lua")
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status, _status_trie, _root)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local file_path = repo_dir .. "/staged.lua"
-			assert.is_not_nil(result_status[file_path])
-			assert.equals("A ", result_status[file_path])
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should detect modified files", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_and_commit_file(
-				repo_dir,
-				"file.lua",
-				"-- original content"
-			)
-
-			helpers.create_file(repo_dir, "file.lua", "-- modified content")
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status, _status_trie, _root)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local file_path = repo_dir .. "/file.lua"
-			assert.is_not_nil(result_status[file_path])
-			assert.equals(" M", result_status[file_path])
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should detect deleted files", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_and_commit_file(repo_dir, "file.lua", "-- content")
-
-			helpers.delete_file(repo_dir, "file.lua")
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status, _status_trie, _root)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local file_path = repo_dir .. "/file.lua"
-			assert.is_not_nil(result_status[file_path])
-			assert.equals(" D", result_status[file_path])
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should detect renamed files", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_and_commit_file(
-				repo_dir,
-				"old_name.lua",
-				"-- content"
-			)
-
-			helpers.rename_file(repo_dir, "old_name.lua", "new_name.lua")
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status, _status_trie, _root)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local new_path = repo_dir .. "/new_name.lua"
-			assert.is_not_nil(result_status[new_path])
-			assert.matches("^R", result_status[new_path])
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should detect files in subdirectories", function()
-			local repo_dir = helpers.create_temp_git_repo()
-
-			helpers.create_and_commit_file(
-				repo_dir,
-				"src/existing.lua",
-				"-- existing"
-			)
-
-			helpers.create_file(repo_dir, "src/new_file.lua", "-- new file")
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status, _status_trie, _root)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local found = false
-			local found_status = nil
-			for path, status in pairs(result_status) do
-				if path:match("new_file%.lua$") then
-					found = true
-					found_status = status
-					break
-				end
-			end
-
-			assert.is_true(found, "new_file.lua should be in git status")
-			assert.equals("??", found_status)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should build status trie for directory lookup", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_directory(repo_dir, "src")
-			helpers.create_file(repo_dir, "src/file.lua", "content")
-
-			local done = false
-			local result_trie, result_root
-
-			git.get_status_async(repo_dir, function(_status, status_trie, root)
-				result_trie = status_trie
-				result_root = root
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.is_not_nil(result_trie)
-			assert.is_not_nil(result_root)
-
-			local trie = require("oil-git.trie")
-			local dir_status =
-				trie.lookup(result_trie, repo_dir .. "/src", result_root)
-			assert.equals("??", dir_status)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should return git root in callback", function()
-			local repo_dir = helpers.create_temp_git_repo()
-
-			local done = false
-			local result_root
-
-			git.get_status_async(repo_dir, function(_status, _status_trie, root)
-				result_root = root
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.is_not_nil(result_root)
-			local normalized_repo = repo_dir:gsub("[/\\]$", "")
-			local normalized_root = result_root:gsub("[/\\]$", "")
-			assert.equals(normalized_repo, normalized_root)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		describe("caching", function()
-			it("should cache results on subsequent calls", function()
-				local repo_dir = helpers.create_temp_git_repo()
-				helpers.create_file(repo_dir, "file.lua", "content")
-
-				local call_count = 0
-				local done = false
-
-				git.get_status_async(repo_dir, function()
-					call_count = call_count + 1
-				end)
-
-				helpers.wait_for(function()
-					return call_count >= 1
-				end)
-
-				local before = helpers.now()
-				git.get_status_async(repo_dir, function()
-					call_count = call_count + 1
-					done = true
-				end)
-				local after = helpers.now()
-
-				helpers.wait_for(function()
-					return done
-				end)
-
-				assert.is_true(after - before < 100)
-				assert.equals(2, call_count)
-
-				helpers.cleanup(repo_dir)
-			end)
-
-			it("should invalidate cache when requested", function()
-				local repo_dir = helpers.create_temp_git_repo()
-				helpers.create_file(repo_dir, "file.lua", "original")
-
-				local done = false
-
-				git.get_status_async(repo_dir, function(_status)
-					done = true
-				end)
-
-				helpers.wait_for(function()
-					return done
-				end)
-
-				helpers.create_file(repo_dir, "file.lua", "modified")
-
-				git.invalidate_cache()
-				done = false
-
-				local second_status
-				git.get_status_async(repo_dir, function(status)
-					second_status = status
-					done = true
-				end)
-
-				helpers.wait_for(function()
-					return done
-				end)
-
-				assert.is_table(second_status)
-
-				helpers.cleanup(repo_dir)
-			end)
-
-			it("should not reuse cache when ignored display changes", function()
-				local repo_dir = helpers.create_temp_git_repo()
-				helpers.create_gitignore(repo_dir, { "ignored.log" })
-				helpers.stage_file(repo_dir, ".gitignore")
-				helpers.commit(repo_dir, "add gitignore")
-				helpers.create_file(repo_dir, "ignored.log", "ignored")
-
-				local uv = vim.uv or vim.loop
-				local original_now = uv.now
-				uv.now = function()
-					return 1000
-				end
-
-				local first_done = false
-				local first_status
-				git.get_status_async(repo_dir, function(status)
-					first_status = status
-					first_done = true
-				end)
-				local first_completed = helpers.wait_for(function()
-					return first_done
-				end)
-
-				config.setup({ debug = false, show_ignored_files = true })
-				local second_done = false
-				local second_status
-				git.get_status_async(repo_dir, function(status)
-					second_status = status
-					second_done = true
-				end)
-				local second_completed = helpers.wait_for(function()
-					return second_done
-				end)
-
-				uv.now = original_now
-
-				assert.is_true(first_completed)
-				assert.is_true(second_completed)
-				assert.is_nil(first_status[repo_dir .. "/ignored.log"])
-				assert.equals("!!", second_status[repo_dir .. "/ignored.log"])
-
-				helpers.cleanup(repo_dir)
-			end)
-		end)
-
-		describe("multiple files", function()
-			it(
-				"should detect multiple files with different statuses",
-				function()
-					local repo_dir = helpers.create_temp_git_repo()
-
-					helpers.create_and_commit_file(
-						repo_dir,
-						"committed.lua",
-						"-- committed"
-					)
-
-					helpers.create_file(
-						repo_dir,
-						"untracked.lua",
-						"-- untracked"
-					)
-
-					helpers.create_file(
-						repo_dir,
-						"committed.lua",
-						"-- modified"
-					)
-
-					helpers.create_file(repo_dir, "staged.lua", "-- staged")
-					helpers.stage_file(repo_dir, "staged.lua")
-
-					local done = false
-					local result_status
-
-					git.get_status_async(repo_dir, function(status)
-						result_status = status
-						done = true
-					end)
-
-					helpers.wait_for(function()
-						return done
-					end)
-
-					assert.equals(
-						" M",
-						result_status[repo_dir .. "/committed.lua"]
-					)
-					assert.equals(
-						"??",
-						result_status[repo_dir .. "/untracked.lua"]
-					)
-					assert.equals(
-						"A ",
-						result_status[repo_dir .. "/staged.lua"]
-					)
-
-					helpers.cleanup(repo_dir)
-				end
-			)
-		end)
+		assert.equals(2, #calls.status)
+		assert.equals("--ignored", calls.status[2][5])
 	end)
 
-	describe("untracked directory handling", function()
-		local repo_dir
-		local trie
-
-		before_each(function()
-			trie = require("oil-git.trie")
-			repo_dir = helpers.create_temp_git_repo()
-			helpers.create_directory(repo_dir, "untracked_dir")
-			helpers.create_file(repo_dir, "untracked_dir/file1.lua", "content")
-			helpers.create_file(repo_dir, "untracked_dir/file2.lua", "content")
-			helpers.create_directory(repo_dir, "untracked_dir/subdir")
-			helpers.create_file(
-				repo_dir,
-				"untracked_dir/subdir/nested.lua",
-				"content"
-			)
-		end)
-
-		after_each(function()
-			helpers.cleanup(repo_dir)
-		end)
-
-		it(
-			"should detect untracked directory without trailing slash",
-			function()
-				local done = false
-				local result_status
-
-				git.get_status_async(repo_dir, function(status)
-					result_status = status
-					done = true
-				end)
-
-				helpers.wait_for(function()
-					return done
-				end)
-
-				local found_key = nil
-				for key, value in pairs(result_status) do
-					if key:match("untracked_dir$") and value == "??" then
-						found_key = key
-						break
-					end
-				end
-
-				assert.is_not_nil(found_key)
-				assert.is_nil(found_key:match("/$"))
-			end
-		)
-
-		it("should build trie supporting nested lookups", function()
-			local done = false
-			local result_trie, result_root
-
-			git.get_status_async(repo_dir, function(_status, status_trie, root)
-				result_trie = status_trie
-				result_root = root
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.equals(
-				"??",
-				trie.lookup(
-					result_trie,
-					repo_dir .. "/untracked_dir",
-					result_root
-				)
-			)
-			assert.equals(
-				"??",
-				trie.lookup(
-					result_trie,
-					repo_dir .. "/untracked_dir/subdir",
-					result_root
-				)
-			)
-			assert.equals(
-				"??",
-				trie.lookup(
-					result_trie,
-					repo_dir .. "/untracked_dir/file1.lua",
-					result_root
-				)
-			)
-			assert.equals(
-				"??",
-				trie.lookup(
-					result_trie,
-					repo_dir .. "/untracked_dir/subdir/nested.lua",
-					result_root
-				)
-			)
-		end)
-
-		it("should handle deeply nested untracked structure", function()
-			helpers.create_directory(repo_dir, "deep/nested/path/here")
-			helpers.create_file(
-				repo_dir,
-				"deep/nested/path/here/file.lua",
-				"content"
-			)
-
-			local done = false
-			local result_trie, result_root
-
-			git.get_status_async(repo_dir, function(_status, status_trie, root)
-				result_trie = status_trie
-				result_root = root
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.equals(
-				"??",
-				trie.lookup(result_trie, repo_dir .. "/deep", result_root)
-			)
-			assert.equals(
-				"??",
-				trie.lookup(
-					result_trie,
-					repo_dir .. "/deep/nested",
-					result_root
-				)
-			)
-			assert.equals(
-				"??",
-				trie.lookup(
-					result_trie,
-					repo_dir .. "/deep/nested/path/here",
-					result_root
-				)
-			)
-			assert.equals(
-				"??",
-				trie.lookup(
-					result_trie,
-					repo_dir .. "/deep/nested/path/here/file.lua",
-					result_root
-				)
-			)
-		end)
+	it("classifies whole directories, negations and special paths", function()
+		local repo = repository()
+		helpers.create_gitignore(repo, { "*.log", "!keep.log", "cache/" })
+		helpers.create_file(repo, "new/cache/inside", "data")
+		helpers.create_file(repo, "new/keep.log", "included")
+		helpers.create_file(repo, "new/two words.log", "ignored")
+		helpers.create_file(repo, "new/-option", "included")
+		helpers.create_file(repo, "new/mixed/source", "included")
+		helpers.create_file(repo, "new/mixed/a.log", "ignored")
+		helpers.create_file(repo, "new/logs_only/a.log", "ignored")
+		local expected =
+			{ ["keep.log"] = true, ["-option"] = true, mixed = true }
+		if not path.is_windows then
+			local special = ":name\nwith\ttab\\"
+			helpers.create_file(repo, "new/" .. special, "included")
+			expected[special] = true
+		end
+		local calls = watch_git()
+		local names, err =
+			await(git.get_untracked_async, repo, path.join(repo, "new"))
+		assert.is_nil(err)
+		assert.same(expected, names)
+		assert.equals(1, #calls.ignore)
+		local none, failure =
+			await(git.get_untracked_async, repo, path.join(repo, "new/cache"))
+		assert.is_nil(failure)
+		assert.same({}, none)
+		assert.equals(2, #calls.ignore)
 	end)
 
-	describe("ignored directory handling", function()
-		local repo_dir
-		local trie
-
-		before_each(function()
-			config.setup({ debug = false, show_ignored_directories = true })
-			trie = require("oil-git.trie")
-			repo_dir = helpers.create_temp_git_repo()
-			helpers.create_gitignore(repo_dir, { "ignored_dir/" })
-			helpers.stage_file(repo_dir, ".gitignore")
-			helpers.commit(repo_dir, "add gitignore")
-			helpers.create_directory(repo_dir, "ignored_dir")
-			helpers.create_file(repo_dir, "ignored_dir/file1.lua", "content")
-			helpers.create_directory(repo_dir, "ignored_dir/subdir")
-			helpers.create_file(
-				repo_dir,
-				"ignored_dir/subdir/nested.lua",
-				"content"
-			)
-		end)
-
-		after_each(function()
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should detect ignored directory via gitignore", function()
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status)
-				result_status = status
-				done = true
+	it("shares one root, status and branch for 100 cold requests", function()
+		local repo = repository()
+		helpers.create_file(repo, "file")
+		local calls = watch_git()
+		local results, branches = {}, {}
+		for i = 1, 100 do
+			git.get_status_async(repo, function(files)
+				results[#results + 1] = { i, files }
 			end)
-
-			helpers.wait_for(function()
-				return done
+			git.get_branch_async(repo .. path.sep, function(branch)
+				branches[#branches + 1] = branch
 			end)
-
-			local found_ignored = false
-			for key, value in pairs(result_status) do
-				if key:match("ignored_dir") and value == "!!" then
-					found_ignored = true
-					break
-				end
-			end
-
-			assert.is_true(found_ignored)
+		end
+		wait_for(function()
+			return #results >= 100 and #branches >= 100
 		end)
-
-		it(
-			"should build trie supporting nested lookups in ignored dirs",
-			function()
-				local done = false
-				local result_trie, result_root
-
-				git.get_status_async(
-					repo_dir,
-					function(_status, status_trie, root)
-						result_trie = status_trie
-						result_root = root
-						done = true
-					end
-				)
-
-				helpers.wait_for(function()
-					return done
-				end)
-
-				assert.equals(
-					"!!",
-					trie.lookup(
-						result_trie,
-						repo_dir .. "/ignored_dir",
-						result_root
-					)
-				)
-				assert.equals(
-					"!!",
-					trie.lookup(
-						result_trie,
-						repo_dir .. "/ignored_dir/subdir",
-						result_root
-					)
-				)
-				assert.equals(
-					"!!",
-					trie.lookup(
-						result_trie,
-						repo_dir .. "/ignored_dir/file1.lua",
-						result_root
-					)
-				)
-			end
-		)
+		local snapshot = status(repo)
+		assert.equals("??", snapshot[path.join(repo, "file")])
+		assert.equals(100, #results)
+		assert.equals(100, #branches)
+		for i, result in ipairs(results) do
+			assert.equals(i, result[1])
+			assert.is_true(snapshot == result[2])
+			assert.equals(branches[1], branches[i])
+		end
+		assert.equals(1, calls.probes)
+		assert.equals(1, #calls.status)
+		assert.equals(1, #calls.branch)
 	end)
 
-	describe("copied file handling", function()
-		it("should detect copied files", function()
-			local repo_dir = helpers.create_temp_git_repo()
-
-			helpers.create_and_commit_file(
-				repo_dir,
-				"original.lua",
-				"-- original content"
-			)
-
-			vim.fn.system({
-				"git",
-				"-C",
-				repo_dir,
-				"cp",
-				"original.lua",
-				"copy.lua",
-			})
-
-			if vim.fn.filereadable(repo_dir .. "/copy.lua") == 0 then
-				helpers.create_file(repo_dir, "copy.lua", "-- original content")
-				helpers.stage_file(repo_dir, "copy.lua")
-			end
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local copy_path = repo_dir .. "/copy.lua"
-			if result_status[copy_path] then
-				assert.is_true(
-					result_status[copy_path]:match("^[CA]") ~= nil,
-					"Expected copy or added status"
-				)
-			end
-
-			helpers.cleanup(repo_dir)
-		end)
+	it("drops an unsubscribed buffer before starting Git", function()
+		local repo = repository()
+		local calls = watch_git()
+		local delivered = false
+		git.get_status_async(repo, function()
+			delivered = true
+		end, 1)
+		git.unsubscribe(1)
+		git.unsubscribe(1)
+		assert.equals(repo, await(git.get_root_async, repo))
+		assert.equals(0, #calls.status)
+		assert.is_false(delivered)
 	end)
 
-	describe("edge cases", function()
-		it("should handle files with special characters", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_file(
-				repo_dir,
-				"file-with_special.chars.lua",
-				"-- content"
-			)
+	it("refreshes expired snapshots without manual invalidation", function()
+		local repo = repository()
+		local clock = 1000
+		uv.now = function()
+			return clock
+		end
+		assert.same({}, status(repo))
+		helpers.create_file(repo, "new")
+		clock = clock + 1000
+		assert.equals("??", status(repo)[path.join(repo, "new")])
+	end)
 
-			local done = false
-			local result_status
+	it("invalidates a containing repository but not a sibling", function()
+		local a, b = repository(), repository()
+		helpers.create_file(a, "one")
+		helpers.create_file(b, "two")
+		local calls = watch_git()
+		local first, second = status(a), status(b)
+		assert.same({ [path.join(a, "one")] = "??" }, first)
+		assert.same({ [path.join(b, "two")] = "??" }, second)
+		helpers.stage_file(a, "one")
+		git.invalidate_cache(path.join(a, "one"))
+		assert.is_true(second == status(b))
+		assert.equals("A ", status(a)[path.join(a, "one")])
+		assert.equals(3, #calls.status)
+	end)
 
-			git.get_status_async(repo_dir, function(status)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local file_path = repo_dir .. "/file-with_special.chars.lua"
-			assert.is_not_nil(result_status[file_path])
-			assert.equals("??", result_status[file_path])
-
-			helpers.cleanup(repo_dir)
+	it("evicts inactive snapshots but keeps attached repositories", function()
+		local parent = directory()
+		local function repo(index)
+			local dir = path.join(parent, tostring(index))
+			helpers.create_directory(dir, ".git")
+			return dir
+		end
+		uv.now = function()
+			return 1000
+		end
+		process.run = function(_, _, finish)
+			finish("")
+		end
+		local pinned, first = repo(0), repo(1)
+		local retained
+		git.get_status_async(pinned, function(files)
+			retained = files
+		end, 1)
+		wait_for(function()
+			return retained ~= nil
 		end)
+		local old = status(first)
+		for i = 2, 20 do
+			status(repo(i))
+		end
+		assert.is_true(retained == status(pinned))
+		assert.is_false(old == status(first))
+		git.unsubscribe(1)
+	end)
 
-		it("should handle very long file paths", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			local deep_path = "a/b/c/d/e/f/g/h/i/j"
-			helpers.create_directory(repo_dir, deep_path)
-			helpers.create_file(
-				repo_dir,
-				deep_path .. "/deep_file.lua",
-				"-- content"
-			)
+	it("coalesces a burst of invalidations into one fresh successor", function()
+		local repo = repository()
+		local job = hold_queries()
+		local results = {}
+		local function collect(files)
+			results[#results + 1] = files
+		end
+		git.get_status_async(repo, collect)
+		local finish = job(1)
+		for _ = 1, 10 do
+			git.invalidate_cache(repo)
+			git.get_status_async(repo, collect)
+		end
+		finish("?? stale\0")
+		local successor = job(2)
+		assert.equals(0, #results)
+		successor("A  current\0")
+		assert.equals(11, #results)
+		assert.same({ [path.join(repo, "current")] = "A " }, status(repo))
+		for _, result in ipairs(results) do
+			assert.is_true(result == results[1])
+		end
+	end)
 
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local found = false
-			for path, _ in pairs(result_status) do
-				if path:match("deep_file%.lua$") or path:match("/a$") then
-					found = true
-					break
-				end
-			end
-			assert.is_true(found)
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should handle multiple rapid async calls", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_file(repo_dir, "file.lua", "-- content")
-
-			local call_count = 0
-			local results = {}
-
-			for _ = 1, 5 do
-				git.get_status_async(
-					repo_dir,
-					function(status, status_trie, root)
-						call_count = call_count + 1
-						table.insert(results, {
-							status = status,
-							trie = status_trie,
-							root = root,
-						})
-					end
-				)
-			end
-
-			helpers.wait_for(function()
-				return call_count >= 5
-			end, 5000)
-
-			assert.equals(5, call_count)
-
-			for _, result in ipairs(results) do
-				assert.is_table(result.status)
-			end
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should handle switching between different repos", function()
-			local repo_dir1 = helpers.create_temp_git_repo()
-			local repo_dir2 = helpers.create_temp_git_repo()
-
-			helpers.create_file(repo_dir1, "file1.lua", "-- repo1")
-			helpers.create_file(repo_dir2, "file2.lua", "-- repo2")
-
-			local results = {}
-			local done_count = 0
-
-			git.get_status_async(repo_dir1, function(status, _trie, root)
-				results.repo1 = { status = status, root = root }
-				done_count = done_count + 1
-			end)
-
-			git.get_status_async(repo_dir2, function(status, _trie, root)
-				results.repo2 = { status = status, root = root }
-				done_count = done_count + 1
-			end)
-
-			helpers.wait_for(function()
-				return done_count >= 2
-			end, 5000)
-
-			assert.is_not_nil(results.repo1.status[repo_dir1 .. "/file1.lua"])
-			assert.is_not_nil(results.repo2.status[repo_dir2 .. "/file2.lua"])
-
-			assert.is_nil(results.repo1.status[repo_dir2 .. "/file2.lua"])
-			assert.is_nil(results.repo2.status[repo_dir1 .. "/file1.lua"])
-
-			helpers.cleanup(repo_dir1)
-			helpers.cleanup(repo_dir2)
-		end)
-
-		it("should handle cache invalidation between repos", function()
-			local repo_dir1 = helpers.create_temp_git_repo()
-			local repo_dir2 = helpers.create_temp_git_repo()
-
-			helpers.create_file(repo_dir1, "file1.lua", "-- repo1")
-
-			local done = false
-			local result1
-
-			git.get_status_async(repo_dir1, function(status)
-				result1 = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
+	it("rechecks generation and subscriptions between deliveries", function()
+		local repo = repository()
+		local job = hold_queries()
+		local results = {}
+		git.get_branch_async(repo, function(branch)
+			results[#results + 1] = branch
 			git.invalidate_cache()
-			done = false
-
-			helpers.create_file(repo_dir2, "file2.lua", "-- repo2")
-
-			local result2
-			git.get_status_async(repo_dir2, function(status)
-				result2 = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.is_not_nil(result1[repo_dir1 .. "/file1.lua"])
-			assert.is_not_nil(result2[repo_dir2 .. "/file2.lua"])
-
-			helpers.cleanup(repo_dir1)
-			helpers.cleanup(repo_dir2)
-		end)
+			git.unsubscribe(2)
+		end, 1)
+		git.get_branch_async(repo, function()
+			results[#results + 1] = "unsubscribed"
+		end, 2)
+		git.get_branch_async(repo, function(branch)
+			results[#results + 1] = branch
+		end, 3)
+		job(1)("old\r\n")
+		assert.same({ "old" }, results)
+		job(2)("new\n")
+		assert.same({ "old", "new" }, results)
+		assert.equals("new", await(git.get_branch_async, repo))
 	end)
 
-	describe("conflict detection", function()
-		it("should detect merge conflicts", function()
-			local repo_dir = helpers.create_temp_git_repo()
-
-			helpers.create_and_commit_file(repo_dir, "file.lua", "-- original")
-
-			vim.fn.system({ "git", "-C", repo_dir, "checkout", "-b", "feature" })
-			helpers.create_file(repo_dir, "file.lua", "-- feature change")
-			helpers.stage_file(repo_dir, "file.lua")
-			helpers.commit(repo_dir, "feature change")
-
-			vim.fn.system({ "git", "-C", repo_dir, "checkout", "master" })
-			helpers.create_file(repo_dir, "file.lua", "-- master change")
-			helpers.stage_file(repo_dir, "file.lua")
-			helpers.commit(repo_dir, "master change")
-
-			vim.fn.system({ "git", "-C", repo_dir, "merge", "feature" })
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			local file_path = repo_dir .. "/file.lua"
-			if result_status[file_path] then
-				local status = result_status[file_path]
-				local is_conflict = status:match("U") ~= nil
-					or status == "AA"
-					or status == "DD"
-				local is_modified = status:match("[AMD]") ~= nil
-				assert.is_true(
-					is_conflict or is_modified,
-					"Expected conflict or modified status, got: " .. status
-				)
+	it(
+		"unsubscribes only the departing buffer during a shared check",
+		function()
+			local root = repository()
+			local job = hold_queries()
+			local dir = path.join(root, "sub")
+			local results = {}
+			local function callback(ignored, err)
+				results[#results + 1] = ignored or err
 			end
+			git.get_untracked_async(root, dir, callback, 1)
+			git.get_untracked_async(root, dir, callback, 2)
+			git.unsubscribe(1)
+			job(1)("file\0")
+			assert.same({ { file = true } }, results)
+			git.get_untracked_async(root, dir, callback, 2)
+			job(2)(nil, "git ls-files: exit code 128", 128)
+			assert.equals("git ls-files: exit code 128", results[2])
+		end
+	)
 
-			helpers.cleanup(repo_dir)
+	it("discards superseded parsing before publishing a snapshot", function()
+		local repo = repository()
+		local job = hold_queries()
+		local results = {}
+		git.get_status_async(repo, function(files)
+			results[#results + 1] = files
 		end)
-	end)
-
-	describe("gitignore patterns", function()
-		before_each(function()
-			config.setup({ debug = false, show_ignored_files = true })
-		end)
-
-		it("should handle wildcard patterns", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_gitignore(repo_dir, { "*.log", "*.tmp" })
-			helpers.stage_file(repo_dir, ".gitignore")
-			helpers.commit(repo_dir, "add gitignore")
-
-			helpers.create_file(repo_dir, "debug.log", "log content")
-			helpers.create_file(repo_dir, "cache.tmp", "tmp content")
-			helpers.create_file(repo_dir, "script.lua", "lua content")
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.equals("!!", result_status[repo_dir .. "/debug.log"])
-			assert.equals("!!", result_status[repo_dir .. "/cache.tmp"])
-			assert.equals("??", result_status[repo_dir .. "/script.lua"])
-
-			helpers.cleanup(repo_dir)
-		end)
-
-		it("should handle negation patterns", function()
-			local repo_dir = helpers.create_temp_git_repo()
-			helpers.create_gitignore(repo_dir, { "*.log", "!important.log" })
-			helpers.stage_file(repo_dir, ".gitignore")
-			helpers.commit(repo_dir, "add gitignore")
-
-			helpers.create_file(repo_dir, "debug.log", "log content")
-			helpers.create_file(repo_dir, "important.log", "important content")
-
-			local done = false
-			local result_status
-
-			git.get_status_async(repo_dir, function(status)
-				result_status = status
-				done = true
-			end)
-
-			helpers.wait_for(function()
-				return done
-			end)
-
-			assert.equals("!!", result_status[repo_dir .. "/debug.log"])
-			assert.equals("??", result_status[repo_dir .. "/important.log"])
-
-			helpers.cleanup(repo_dir)
-		end)
-	end)
-
-	describe("spawn failure handling", function()
-		it("should handle non-existent directory gracefully", function()
-			local done = false
-			local result_status
-
-			git.get_status_async(
-				"/nonexistent/path/that/cannot/exist",
-				function(status)
-					result_status = status
-					done = true
-				end
-			)
-
-			helpers.wait_for(function()
-				return done
-			end, 2000)
-
-			assert.same({}, result_status)
-		end)
-	end)
-
-	describe("Windows compatibility", function()
-		it("should normalize Windows-style paths from git output", function()
-			local path_module = require("oil-git.path")
-			local orig_is_windows = path_module.is_windows
-
-			path_module.is_windows = true
-
-			local git_output = "C:/Users/newholder/projects/my-repo"
-			local normalized = path_module.git_to_os(git_output)
-
-			assert.equals("C:\\Users\\newholder\\projects\\my-repo", normalized)
-
-			path_module.is_windows = orig_is_windows
-		end)
-
-		it("should strip trailing newlines from git output", function()
-			local test_cases = {
-				{ input = "C:/Users/test\n", expected = "C:/Users/test" },
-				{ input = "C:/Users/test\r\n", expected = "C:/Users/test" },
-				{ input = "C:/Users/test\n\n", expected = "C:/Users/test" },
-				{ input = "/home/user/repo\n", expected = "/home/user/repo" },
-			}
-
-			for _, tc in ipairs(test_cases) do
-				local result = tc.input:gsub("[\r\n]+$", "")
-				assert.equals(tc.expected, result)
-			end
-		end)
-
-		it("should handle drive letter paths on mocked Windows", function()
-			local path_module = require("oil-git.path")
-			local orig_is_windows = path_module.is_windows
-
-			path_module.is_windows = true
-
-			local test_cases = {
-				{
-					input = "C:/Users/test/project",
-					expected = "C:\\Users\\test\\project",
-				},
-				{
-					input = "D:/Work/repos/my-app",
-					expected = "D:\\Work\\repos\\my-app",
-				},
-				{
-					input = "E:/",
-					expected = "E:\\",
-				},
-			}
-
-			for _, tc in ipairs(test_cases) do
-				local result = path_module.git_to_os(tc.input)
-				assert.equals(tc.expected, result)
-			end
-
-			path_module.is_windows = orig_is_windows
-		end)
-
-		it("should handle network paths on mocked Windows", function()
-			local path_module = require("oil-git.path")
-			local orig_is_windows = path_module.is_windows
-
-			path_module.is_windows = true
-
-			local result = path_module.git_to_os("//server/share/project")
-			assert.equals("\\\\server\\share\\project", result)
-
-			path_module.is_windows = orig_is_windows
-		end)
+		local finish = job(1)
+		local elapsed = 0
+		uv.hrtime = function()
+			elapsed = elapsed + 100000000
+			return elapsed
+		end
+		finish(string.rep("?? old\0", 2048))
+		uv.hrtime = hrtime
+		git.invalidate_cache(repo)
+		assert.equals(0, #results)
+		job(2)("")
+		assert.same({ {} }, results)
 	end)
 end)

@@ -3,11 +3,8 @@ local M = {}
 local config = require("oil-git.config")
 
 function M.debug_log(level, msg, ...)
-	local cfg = config.get()
-	if not cfg.debug then
-		return
-	end
-	if cfg.debug == "minimal" and level == "verbose" then
+	local mode = config.get_raw().debug
+	if not mode or (mode == "minimal" and level == "verbose") then
 		return
 	end
 

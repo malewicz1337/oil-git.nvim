@@ -16,7 +16,7 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           version: latest
-          args: --check .
+          args: --check lua/ plugin/ ftplugin/ tests/
 
   check:
     name: Luacheck
@@ -28,46 +28,55 @@ jobs:
           luaVersion: "5.1"
       - uses: leafo/gh-actions-luarocks@v4
       - run: luarocks install luacheck
-      - run: luacheck .
+      - run: make luacheck
 
   test:
-    name: Tests
+    name: Neovim ${{ matrix.nvim }} (${{ matrix.os }})
     needs: [lint, check]
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oil's nvim-0.8 and nvim-0.9 branches share a revision.
+          - os: ubuntu-latest
+            nvim: v0.8.3
+            oil: 17c0a8faaf48298a0c0cfb0d757c0eaee4ff7a32
+            plenary: a3e3bc82a3f95c5ed0d7201546d5d2c19b20d683
+          - os: ubuntu-latest
+            nvim: v0.9.5
+            oil: 17c0a8faaf48298a0c0cfb0d757c0eaee4ff7a32
+            plenary: a3e3bc82a3f95c5ed0d7201546d5d2c19b20d683
+          - os: ubuntu-latest
+            nvim: v0.10.4
+          - os: ubuntu-latest
+            nvim: stable
+          - os: windows-latest
+            nvim: stable
+    runs-on: ${{ matrix.os }}
+    env:
+      OIL_GIT_TEST_DEPS: ${{ github.workspace }}/.deps
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup Neovim
-        uses: rhysd/action-setup-vim@v1
+      - uses: actions/checkout@v6
+      - uses: rhysd/action-setup-vim@v1
         with:
           neovim: true
-          version: stable
-
-      - name: Setup Lua
-        uses: leafo/gh-actions-lua@v12
+          version: ${{ matrix.nvim }}
+      - uses: actions/checkout@v6
         with:
-          luaVersion: "5.1"
-
-      - name: Setup LuaRocks
-        uses: leafo/gh-actions-luarocks@v4
-
-      - name: Install plenary.nvim
-        run: |
-          mkdir -p ~/.local/share/nvim/site/pack/vendor/start
-          git clone --depth 1 https://github.com/nvim-lua/plenary.nvim ~/.local/share/nvim/site/pack/vendor/start/plenary.nvim
-
-      - name: Install oil.nvim
-        run: |
-          git clone --depth 1 https://github.com/stevearc/oil.nvim ~/.local/share/nvim/site/pack/vendor/start/oil.nvim
-
-      - name: Configure Git for tests
-        run: |
-          git config --global user.email "test@test.com"
-          git config --global user.name "Test"
-          git config --global init.defaultBranch main
-
+          repository: nvim-lua/plenary.nvim
+          ref: ${{ matrix.plenary || '74b06c6c75e4eeb3108ec01852001636d85a932b' }}
+          path: .deps/plenary.nvim
+      - uses: actions/checkout@v6
+        with:
+          repository: stevearc/oil.nvim
+          ref: ${{ matrix.oil || 'a4f13bead0adbae0744ed8b9920144c9852e8a0f' }}
+          path: .deps/oil.nvim
       - name: Run tests
-        run: |
-          nvim --headless -u tests/minimal_init.lua \
-            -c "PlenaryBustedDirectory tests/plenary/ {minimal_init='tests/minimal_init.lua', sequential=true}"
+        if: runner.os == 'Linux'
+        run: make test
+      - name: Native Windows startup smoke
+        if: runner.os == 'Windows'
+        run: >-
+          nvim --headless --noplugin -u tests/minimal_init.lua
+          -c "lua require('plenary.busted').run('tests/plenary/startup_spec.lua')"
+          -c "1cquit"

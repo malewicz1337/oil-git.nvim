@@ -1,24 +1,7 @@
 #!/bin/sh
-#
-# Pre-commit hook for oil-git.nvim
-# Runs format check, luacheck, and tests before allowing commit
-# Fails fast on first error
-
 set -e
 
-echo "Running pre-commit checks..."
-
-echo ""
-echo "==> Checking formatting (stylua)..."
-stylua --check lua/ tests/
-
-echo ""
-echo "==> Running luacheck..."
-luacheck lua/ tests/
-
-echo ""
-echo "==> Running tests..."
-make test
-
-echo ""
-echo "All pre-commit checks passed!"
+# Fixture repositories must not inherit the committing worktree or index.
+local_vars=$(git rev-parse --local-env-vars)
+unset $local_vars
+exec make check
